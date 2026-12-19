@@ -1,6 +1,6 @@
 # EmonLens 评测增强功能使用指南
 
-> 适用版本：0.1.0 + 2026-11 评测增强迁移（样本契约 v2、Judge 模板与 CLAIMS、TRAJECTORY、批量导入导出、数据集合成、评测缓存、SDK/CLI）。
+> 适用版本：0.2.0（在 0.1.0 评测增强基础上新增：Playground 矩阵实验与 Diff、Prompt 版本 × 实验打通、GitHub Action 与 PR 评论）。
 > 面向：要落地 RAG / Agent / 多轮评测的评测同学、Agent 负责人和 CI 维护者。
 > 本文只讲“怎么用、字段怎么填、失败怎么查”。评测准入的整体流程见《EmonLens评测与准入操作指南》；部署与环境变量见《EmonLens部署运维手册》。
 
@@ -20,6 +20,10 @@
 | 评测缓存 | 配置开关 | 重复 Judge 调用不重复付费 | 默认关闭 |
 | 成本报告 | `GET /api/v1/datasets/{id}/runs/{runId}/cost`；运行报告成本区 | 按阶段/模型/评估器看 token 与费用 | 可用 |
 | SDK / CLI | `emonlens` Python 包 | CI 提交评测、等待结果、校验历史 Gate | 可用；需开放 API Token |
+| 矩阵实验（0.2.0） | 构建 →「调试与提示词」→「矩阵实验」 | 一次跑「数据集 × prompt 版本 × 模型」网格，看谁的输出更好 | 可用；默认 20 样本 × 8 列 |
+| 矩阵 Diff（0.2.0） | 矩阵详情 → Diff | 逐样本给出改进 / 退步 / 有得有失 / 持平 | 可用；语义判定消耗 judge 调用 |
+| Prompt 版本绑定（0.2.0） | run 请求带 `promptName`/`promptVersion` | 回答「这次 run 评的是哪个 prompt 版本」 | 可用；绑定后进候选指纹 |
+| CI 门禁 Action（0.2.0） | 仓库根 `action.yml` | PR 上跑评测并把 Gate 结论回写成评论 | 可用；需 `pull-requests: write` |
 
 **三条使用原则：**
 
@@ -56,6 +60,7 @@
 | `emonlens.eval.llm.initial-backoff-ms` | — | `500` | 首次重试退避 |
 | `emonlens.eval.llm.max-backoff-ms` | — | `5000` | 最大退避 |
 | `emonlens.eval.llm.jitter` | — | `0.3` | 退避抖动比例 |
+| `emonlens.eval.sdk-result-grace-hours` | — | `24` | SDK 评测器结果回写宽限期；超时未回写按 SKIPPED 收敛 |
 | `emonlens.dataset-synthesis.enabled` | `EMONLENS_DATASET_SYNTHESIS_ENABLED` | `false` | 允许创建合成任务 |
 | `emonlens.dataset-synthesis.max-candidates` | — | `50` | 单任务候选硬上限 |
 | `emonlens.dataset-synthesis.min-quality` | — | `0.6` | critic 默认阈值 |
@@ -77,7 +82,7 @@
 
 没有 `TRACE_CONTENT` 时：页面隐藏正文，导出只含标签、状态和 hash；添加/编辑样本、导入、创建合成任务、批准候选都会被拒绝（避免盲编辑把正文覆盖为空）；合成任务的 source/payload 和候选过滤原因备注也会被裁剪；运行报告中的 input/expected、检索上下文、期望工具、多轮、期望、claim 原文/理由会被移除，只保留 `claimAggregate` 的计数与比例。不要用“没有正文”判断样本为空。
 
-开放 API Token 在「系统设置 → API Token」签发，明文只显示一次；根据用途勾选 `eval:run`、`eval:read`、`score:read`。请求头是 `X-Api-Token: eak-...`，不要和数据面的 Ingest Key 混用。
+开放 API Token 在「系统设置 → API Token」签发，明文只显示一次；根据用途勾选 `eval:run`、`eval:read`、`eval:content`、`score:read`。请求头是 `X-Api-Token: eak-...`，不要和数据面的 Ingest Key 混用。`eval:content` 只用于 SDK 评测器拉取样本载荷（含正文）；没有它时 sdk-tasks 只回传 hash 与状态。
 
 ### 2.4 数据库迁移
 
@@ -89,6 +94,7 @@ mysql -u<user> -p <db> < emonlens-server/sql/migrations/2026-11-09-judge-templat
 mysql -u<user> -p <db> < emonlens-server/sql/migrations/2026-11-16-eval-cache.sql
 mysql -u<user> -p <db> < emonlens-server/sql/migrations/2026-11-23-dataset-synthesis.sql
 mysql -u<user> -p <db> < emonlens-server/sql/migrations/2026-11-30-dataset-item-hash-index.sql
+mysql -u<user> -p <db> < emonlens-server/sql/migrations/2026-12-07-eval-task-type.sql
 ```
 
 迁移只加表/加列/加索引，不改写旧样本。旧样本保持 `schemaVersion=1`，旧 run 和 Gate 继续按原样读取。
@@ -608,6 +614,53 @@ curl -X POST "$HOST/api/v1/evaluators" \
 curl "$HOST/api/v1/evaluators/presets" -H "Authorization: Bearer $JWT"
 ```
 
+### 6.7 SDK 评测器（自定义 Python scorer）
+
+需要表达"表达式/正则/Judge 都写不出来的判定逻辑"（金额核算、领域校验、内部 SDK 调用）时，用 SDK 评测器：**服务端只声明输入契约，判定代码在你的环境执行，结果经开放 API 回写任务账本**。服务端不执行任何用户代码。
+
+**创建评估器**：类型选 `SDK`，填「输入契约」（requiredFields，如 `input, candidate_output, expected_output`）与可选 `scorerRef`（ scorer 代码的人类可读引用，仅留痕）。
+
+**写 scorer**（`my_scorers.py`）：
+
+```python
+import emonlens
+
+@emonlens.scorer("amount-check")
+def check(sample: emonlens.SdkSample):
+    # sample.input / sample.candidate_output / sample.expected_output 等快捷属性
+    # sample.missing_fields() 返回契约声明但载荷缺失的字段（建议此时返回 UNKNOWN）
+    if sample.missing_fields():
+        return {"verdict": "UNKNOWN", "reasonCode": "EVIDENCE_MISSING"}
+    return sample.expected_output in (sample.candidate_output or "")
+```
+
+返回值按宽容度归一：`bool`（True=PASS/False=FAIL）、0–1 数值（score）、
+`dict`（`verdict/score/reason/reasonCode`）或 `emonlens.ScorerResult`。
+scorer 抛异常按 `ERROR` 记账（reasonCode `SCORER_RAISED`），不会让整批回写失败。
+
+**运行**（run 终态后自动拉取任务、执行、回写）：
+
+```bash
+emonlens eval run --dataset ds-... --evaluator ev-... --wait   --sdk-runner ./my_scorers.py --assert
+
+# 对已有 run 补跑 / 重放 scorer（幂等重复返回 DUPLICATE，不重复记账）
+emonlens eval sdk --run run-... --runner ./my_scorers.py
+```
+
+```python
+summary = emonlens.run_sdk_scorers(run_id, "./my_scorers.py")
+summary["applied"]   # 成功回写数
+summary["conflicts"] # 与已落账本结论冲突数（终态不可覆盖）
+```
+
+**语义与口径**：
+
+- worker 执行样本时跳过 SDK 评估器；其样本级结论先按 `UNKNOWN`（reasonCode `AWAITING_SDK_RESULTS`）占位参与聚合，**计数守恒在任意时刻成立**；
+- 结果回写后按任务账本重聚合该样本并刷新 run 计数；迟到的重复回写返回 `DUPLICATE`，与已落结论不一致返回 `CONFLICT`；
+- Token 需要 `eval:read`（拉任务）+ `eval:run`（回写）；样本正文还要求 `eval:content`，没有它时载荷只含 hash 与状态；
+- run 终态后超过 `emonlens.eval.sdk-result-grace-hours`（默认 24h）仍未回写的任务按 `SKIPPED`（`SDK_RESULT_NOT_RECEIVED`）收敛；
+- Gate 新增检查项 `SDK_EVALUATORS`：声明了 SDK 评估器但结果未收齐 → `BLOCKED`，CI 不得放行。
+
 ---
 
 ## 7. 运行、结果与成本
@@ -745,6 +798,14 @@ emonlens.assert_test(result, fail_on=["FAIL", "BLOCKED"])
 # 校验历史 Gate；CI 必须消费 usable + decision
 verification = emonlens.gate_check("gate-id")
 assert verification["usable"] and verification["decision"] == "PASS"
+
+# SDK 评测器：注册 scorer 并回写结果（详见 §6.7）
+@emonlens.scorer("amount-check")
+def amount_check(sample: emonlens.SdkSample):
+    return sample.expected_output in (sample.candidate_output or "")
+
+summary = emonlens.run_sdk_scorers(run_id, {"amount-check": amount_check})
+assert summary["conflicts"] == 0
 ```
 
 `evaluate` 自动生成 `Idempotency-Key`；在 CI 重试同一提交时，建议显式传 `idempotency_key`，避免重复创建 run。
@@ -771,11 +832,17 @@ emonlens eval run --dataset ds-... --evaluator eval-1 --json
 # 断言模式：FAIL/BLOCKED/UNKNOWN 非零退出
 emonlens eval run --dataset ds-... --evaluator eval-1 --wait --assert
 
+# SDK 评测器：run 终态后执行本地 scorer 并回写（自动启用 --wait）
+emonlens eval run --dataset ds-... --evaluator ev-... --wait --sdk-runner ./my_scorers.py
+
+# 对已有 run 执行 SDK scorer（幂等；可重放）
+emonlens eval sdk --run run-... --runner ./my_scorers.py
+
 # 校验历史 Gate
 emonlens gate check --gate-id gate-... --json
 ```
 
-CLI 支持的 `eval run` 参数：`--dataset`、`--suite`、`--evaluator`（可重复）、`--mode`、`--revision`、`--candidate-label`、`--wait`、`--timeout`、`--poll-interval`、`--json`、`--assert`。`--system-prompt`、`--model`、预算、`reviewMode` 等参数目前只在 Python API/开放 API 中可用。
+CLI 支持的 `eval run` 参数：`--dataset`、`--suite`、`--evaluator`（可重复）、`--mode`、`--revision`、`--candidate-label`、`--wait`、`--timeout`、`--poll-interval`、`--json`、`--assert`、`--sdk-runner`。`--system-prompt`、`--model`、预算、`reviewMode` 等参数目前只在 Python API/开放 API 中可用。
 
 ### 8.5 退出码
 
@@ -844,6 +911,12 @@ CI 示例：
 - [ ] 开启缓存后重跑同一 REPLAY：第二次 `cacheHit=true`，成本报告 `cache.hits=1`、`hitRate=100`（单次评估命中时）。
 - [ ] 用 CLI `--wait --assert` 跑通；历史 Gate `gate check` 退出码符合预期。
 - [ ] 含 Judge 的 run 在未完成盲审时 Gate 为 BLOCKED；完成至少 10 条盲审且一致率 ≥80% 后再生成 Gate。
+- [ ] 矩阵：预估给出格数/调用数/成本；未确认 `confirmEstimate` 时受理被拒；跑完能导出 CSV。
+- [ ] 矩阵 Diff：输出完全一致的列给出 `SAME` + `TIE`（不产生 judge 调用）；偏好与评估冲突时给出 `TRADEOFF`。
+- [ ] 绑定了 `production` prompt 的 run 在 production 换版后，`gate check` 返回不可用且原因含 `PROMPT_PRODUCTION_MOVED`。
+- [ ] `GET /api/v1/prompts/{name}/runs` 能回答「这条 prompt 版本被哪些 run 评过、Gate 结论是什么」。
+- [ ] 同一数据集打两次 `baseline` 标签后，按标签只有一条 run 命中。
+- [ ] CI：`emonlens eval run --report-json` + `emonlens ci comment --dry-run` 能在本地渲染出带结论与检查项的评论。
 
 ---
 
@@ -873,4 +946,742 @@ CI 示例：
 - 界面上的状态、严重级、类型、决策等枚举统一显示中文（如 OPEN→待处理、HIGH→高、PASS→通过、REPLAY→重放）；技术代码保留在悬停提示里，便于与 API/日志对账。
 - 枚举字典集中在 `emonlens-ui/src/common/i18n.js`，已按 `zh / en` 双语结构组织，并提供 `setLocale()`；后续接入“系统设置/用户偏好”语言切换时，只需要切换 locale，不需要改页面。
 - 列表卡片统一固定高度：数据增多时在卡片内滚动，分页/表头保持可见（触发历史、异常发现、样本、实验、审计记录等均已按此处理）。
+
+---
+
+## 13. Playground 矩阵实验与 Diff（0.2.0）
+
+调 prompt 时最常见的问题是「改完之后到底变好了没有」，靠肉眼比输出不可靠。矩阵把「数据集样本 × 列（prompt 版本 × 模型 × 参数）」一次跑成网格，再按列给出逐样本 Diff。
+
+### 13.1 页面上怎么用
+
+入口：构建 →「调试与提示词」→「矩阵实验」（`/matrix`）。
+
+1. 选数据集与样本数（默认 10，上限 20；可用 `emonlens.playground.matrix.max-samples` 调整）。
+2. 可选挂 1–5 个评估器（EXPRESSION / REGEX / LLM_JUDGE / TRAJECTORY）。挂上之后每个格子会同时给出 `PASS/FAIL/UNKNOWN/ERROR` 与平均分。
+3. 添加列：每列可以是「提示词库里的某个版本」或直接写的模板；指定模型与温度。
+4. 点「预估成本」→ 看格数、预计外部调用次数、预计 token 与成本（按「模型价格」计价；没配价目的模型会显式列出，不伪造总额）。
+5. 点「运行矩阵」：受理后后台按并发度执行，页面每 1.5 秒刷新进度。
+6. 跑完可「导出 CSV」；选 base 列与对比列点「对比」得到 Diff；需要成为准入证据时点「升格为正式实验」。
+
+### 13.2 API
+
+```bash
+# 1) 预估（只算不落库）
+curl -s -X POST "$HOST/api/v1/playground/matrices/estimate" \
+  -H "Authorization: Bearer $JWT" -H 'Content-Type: application/json' -d '{
+    "datasetId": "ds-1",
+    "sampleLimit": 5,
+    "evaluatorIds": ["ev-1"],
+    "columns": [
+      {"key":"c1","label":"v2-gpt4o","promptName":"support-assistant","promptVersion":2,"model":"gpt-4o","temperature":0.2},
+      {"key":"c2","label":"v3-gpt4o","promptName":"support-assistant","promptVersion":3,"model":"gpt-4o","temperature":0.2}
+    ]}'
+
+# 2) 受理（必须确认成本；同 Idempotency-Key 同请求返回同一矩阵）
+curl -s -X POST "$HOST/api/v1/playground/matrices" \
+  -H "Authorization: Bearer $JWT" -H "Idempotency-Key: matrix-2026-11-03-1" \
+  -H 'Content-Type: application/json' -d '{ ...同上..., "confirmEstimate": true }'
+
+# 3) 看进度与结果（cells 内含 output / latencyMs / tokens / cost / scores）
+curl -s "$HOST/api/v1/playground/matrices/{matrixId}" -H "Authorization: Bearer $JWT"
+
+# 4) 导出网格 CSV
+curl -s "$HOST/api/v1/playground/matrices/{matrixId}/export.csv" -H "Authorization: Bearer $JWT" -o grid.csv
+
+# 5) Diff（base 列 vs 目标列）
+curl -s -X POST "$HOST/api/v1/playground/matrices/{matrixId}/diff" \
+  -H "Authorization: Bearer $JWT" -H 'Content-Type: application/json' \
+  -d '{"baseColumn":"c1","targetColumn":"c2"}'
+```
+
+### 13.3 结论怎么读
+
+- `deterministic`：`SAME`（输出 hash 或归一化文本一致）/ `CHANGED` / `MISSING`（有一列没输出）。
+- `preference`：把目标列当候选 B —— `IMPROVEMENT`（B 更好）/ `REGRESSION`（A 更好）/ `TIE` / `UNKNOWN`（方向冲突或调用失败，不硬判）。
+- `TRADEOFF`：语义偏好与评估结论冲突时出现，原因码是 `PREFERENCE_UP_SCORE_DOWN`（judge 说更好但评估从 PASS 变 FAIL）或反向。看到它说明「有得有失」，不要当成纯改进。
+- 每个 `diff.items[]` 都能追溯到样本，`calls_json` 保留 judge 的实际呈现顺序与模型，供事后复核。
+
+### 13.4 边界与限制
+
+- 矩阵**不是**准入证据：没有候选指纹、不进 Gate、不进信任分。要放行必须「升格为正式实验」（见 §14.2）。
+- 默认硬上限：20 样本 / 8 列 / 200 格 / 1000 次外部调用；超限直接 400 并说明原因。
+- 不支持 SDK 评估器（需要外部回写），会在受理时拒绝。
+- 单格失败写 `ERROR` 且矩阵落 `PARTIAL`，不会中断整批；实例重启时残留 `RUNNING` 会标 `FAILED`（不假装还在跑）。
+
+---
+
+## 14. Prompt 版本 × 实验与 CI 门禁（0.2.0）
+
+### 14.1 让 run 绑定 prompt 版本
+
+提交 run 时带上 `promptName`（可选 `promptVersion` / `promptLabel`）：
+
+```bash
+curl -s -X POST "$HOST/api/v1/open/eval-runs" \
+  -H "X-Api-Token: $TOKEN" -H "Idempotency-Key: run-2026-11-03-1" \
+  -H 'Content-Type: application/json' -d '{
+    "datasetId": "ds-1", "evaluatorIds": ["ev-1"], "mode": "REPLAY",
+    "promptName": "support-assistant", "promptLabel": "production",
+    "runLabel": "candidate", "commitSha": "'"$GITHUB_SHA"'"
+  }'
+```
+
+- 只给 `promptName` 时按 `promptLabel` 解析（缺省 `production`）；给 `promptVersion` 则以版本为准。
+- 解析出的 `(name, version, hash)` 进候选指纹：换版本 → 指纹变化 → 两条 run 自然不可比。
+- 每次解析都留痕（`et_prompt_resolution`：谁、什么时候、按哪个 label、取到哪个版本）。
+
+### 14.2 从矩阵升格为正式实验
+
+```bash
+curl -s -X POST "$HOST/api/v1/playground/matrices/{matrixId}/columns/c2/promote" \
+  -H "Authorization: Bearer $JWT" -H 'Content-Type: application/json' \
+  -d '{"runLabel":"candidate","commitSha":"<你的 commit sha>"}'
+```
+
+升格沿用该列冻结的 prompt 版本与生成参数，创建一条 dataset run；幂等键由「矩阵 + 列」推导，重复点击返回同一条 run，不会重复计费。
+
+### 14.3 Gate 会因 prompt 改版而失效
+
+- 新增检查项 `PROMPT_BINDING`：绑定了 prompt 的 run 必须能给出 `version + hash`；若绑定的是 `production` 标签，**当前** production 指针必须仍指向同一版本。
+- verification 的失效原因新增 `PROMPT_PRODUCTION_MOVED:name:v旧->v新` 与 `PROMPT_PRODUCTION_MISSING:name`：prompt 改版（把 production 指向新版本）后，旧 Gate 立即 `usable=false`，CI 必须重新跑评测。
+- 未绑定 prompt 的历史 run 不受影响（不新增检查项，保持向后兼容）。
+
+### 14.4 从 prompt 版本反查评估证据
+
+`GET /api/v1/prompts/{name}/runs` 返回每条绑定过该 prompt 的 run：版本、run 标签、提交号、通过/失败计数、最新 Gate 决策与有效期。页面上在「提示词 → 版本抽屉」里以「评估证据」表展示。
+
+### 14.5 GitHub Action 与 PR 评论
+
+根目录 `action.yml` 是官方 composite Action，示例工作流见 `docs/examples/github-action-eval.yml`。
+
+```yaml
+permissions:
+  contents: read
+  pull-requests: write        # 评论需要写权限
+
+steps:
+  - uses: actions/checkout@v4
+  - name: EmonLens eval gate
+    id: emonlens
+    uses: your-org/emonlens@v0.2.0
+    with:
+      host: ${{ vars.EMONLENS_HOST }}
+      api-token: ${{ secrets.EMONLENS_API_TOKEN }}
+      dataset: ${{ vars.EMONLENS_DATASET_ID }}
+      evaluators: ${{ vars.EMONLENS_EVALUATOR_IDS }}
+      mode: REPLAY
+      prompt-name: support-assistant
+      prompt-label: production
+      baseline-label: baseline
+      comment: "true"
+```
+
+- Action 内部：`emonlens eval run --wait --assert --report-json` → 渲染评论（同一条 PR 只保留一条，按隐藏 marker 幂等更新）→ 用 CLI 退出码决定 job 结果（0 PASS / 2 FAIL / 3 BLOCKED / 4 错误 / 5 超时）。
+- 基线的来源：给某条 run 打 `baseline` 标签（`POST /api/v1/datasets/{id}/runs/{runId}/label`），同一数据集内该标签唯一；Action 会解析最近一条基线并把 `PASS→FAIL` / `FAIL→PASS` 写进评论。
+- 评论只包含计数、Gate 检查项与标识（prompt 版本 / commit），**不含样本正文**；Gate verification 不可用时评论会明确写「不得作为放行依据」。
+
+本地不装 GitHub 也能看渲染效果：
+
+```bash
+emonlens eval run --dataset ds-1 --suite suite-1 --wait --assert \
+  --prompt-name support-assistant --baseline-label baseline \
+  --report-json report.json
+emonlens ci comment --report report.json --dry-run
+```
+
+---
+
+## 15. 评估规则 v2：scope / filter / 回溯（R2-1）
+
+在线评估从「一套全局采样率」升级为**规则对象**。只要某个工作空间里创建并启用了规则，自动评估就按规则走；
+没有规则的空间行为完全不变（向后兼容），删掉/禁用全部规则即回退到全局采样。
+
+### 15.1 一条规则是什么
+
+| 字段 | 含义 |
+| --- | --- |
+| `ruleKey` | 规则标识（字母数字与 `_.:-`，最长 100；`summary`/`rewinds` 是保留字） |
+| `scope` | `TRACE`（trace 完成后评估）或 `SESSION`（会话空闲后聚合评估） |
+| `filters` | 全部满足才命中：`agentKeys` / `agentVersions` / `environments` / `promptNames` / `minDurationMs` / `maxDurationMs` / `onlyErrors` |
+| `evaluatorIds` | 1–5 个评估器 |
+| `sampleRate` | 0–1；**错误 trace 在 `errorForced` 下无视采样率** |
+| `maxPerHour` | 每小时评估次数上限；0=不限（按命中账本计数，重启不清零） |
+| `sessionIdleMinutes` | SESSION scope：空闲多少分钟后评估（默认 5） |
+| `priority` | 越小越先匹配；多规则命中同一批评估器时用它决定谁"真正执行" |
+
+```bash
+# 1) 建规则：只评 support-agent 的慢请求，采样 20%，错误全量，每小时最多 200 次
+curl -s -X POST "$HOST/api/v1/eval-rules" -H "Authorization: Bearer $JWT" \
+  -H 'Content-Type: application/json' -d '{
+    "ruleKey": "support-slow",
+    "name": "客服慢请求",
+    "scope": "TRACE",
+    "filters": {"agentKeys": ["support-agent"], "minDurationMs": 3000},
+    "evaluatorIds": ["ev-1"],
+    "sampleRate": 0.2,
+    "errorForced": true,
+    "maxPerHour": 200
+  }'
+
+# 2) 会话级规则：会话空闲 10 分钟后对多轮聚合视图评估一次
+curl -s -X POST "$HOST/api/v1/eval-rules" -H "Authorization: Bearer $JWT" \
+  -H 'Content-Type: application/json' -d '{
+    "ruleKey": "session-quality", "scope": "SESSION",
+    "evaluatorIds": ["ev-session"], "sessionIdleMinutes": 10
+  }'
+
+# 3) 汇总（按 scope 与规则分区，另带命中决策计数）
+curl -s "$HOST/api/v1/eval-rules/summary?windowHours=24" -H "Authorization: Bearer $JWT"
+```
+
+### 15.2 幂等与去重（为什么不会重复花钱）
+
+- 命中账本 `et_eval_rule_hit` 的唯一键是 `(rule_key, subject_id)`：同一条规则对同一条 trace / 同一个会话
+  **只评估一次**。重复的 trace 完成事件、Rewind 重跑、多个规则同时命中都不会产生第二次调用。
+- 多规则命中同一批评估器时，按 `priority` 顺序执行，同一评估器只跑一次；后命中的规则记 `DEDUPED`，
+  结论的 `rule_key` 是**实际执行**的那条规则。
+- 小时预算也读账本（`SAMPLED` + `FORCED` 计数），所以重启进程不会"刷新额度"。预算用尽记 `SKIPPED_BUDGET`。
+
+### 15.3 SESSION scope 的口径
+
+- 会话成员按 `session_id` 聚合，用每轮的 `inputPreview` / `outputPreview` 拼成多轮摘录作为候选输出；
+  **不读取正文内容**（不受 `TRACE_CONTENT` 权限影响，也不会把正文写进评估请求之外的存储）。
+- 结论写入 `et_eval_result`，带 `scope=SESSION`、`session_id`、`rule_key`，主体 id 为 `session:<sessionId>`
+  （避免与真实 trace 的 `(evaluator, trace, attempt)` 唯一键冲突）。
+- 会话仍活跃时不评估；空闲超过 `sessionIdleMinutes` 后由后台扫描补评，或由 `/summary` 前的正常流程触发。
+
+### 15.4 Rewind：按 filter 补评历史 trace
+
+```bash
+# 建作业（同 Idempotency-Key 返回同一作业）
+curl -s -X POST "$HOST/api/v1/eval-rules/support-slow/rewinds" \
+  -H "Authorization: Bearer $JWT" -H "Idempotency-Key: rewind-2026-11-11-1" \
+  -H 'Content-Type: application/json' -d '{
+    "filters": {"minStartTime": "2026-11-01T00:00:00", "agentKeys": ["support-agent"]},
+    "ratePerMinute": 120,
+    "limit": 500
+  }'
+
+# 观察 / 暂停 / 恢复 / 取消
+curl -s "$HOST/api/v1/eval-rules/rewinds/$JOB" -H "Authorization: Bearer $JWT"
+curl -s -X POST "$HOST/api/v1/eval-rules/rewinds/$JOB/pause"  -H "Authorization: Bearer $JWT"
+curl -s -X POST "$HOST/api/v1/eval-rules/rewinds/$JOB/resume" -H "Authorization: Bearer $JWT"
+curl -s -X POST "$HOST/api/v1/eval-rules/rewinds/$JOB/cancel" -H "Authorization: Bearer $JWT"
+```
+
+- 游标按 `(start_time, trace_id)` 递增，暂停后保留游标，恢复从断点继续。
+- 每轮处理量 = `ratePerMinute/12`（调度每 5 秒一轮，因此约等于每分钟 `ratePerMinute` 条）。
+- 已评估过的 trace 会记 `deduped` 而不是重复评估；`evaluated/deduped/failed` 三个计数可直接判断作业效果。
+
+### 15.5 与旧全局采样的关系
+
+| 场景 | 行为 |
+| --- | --- |
+| 工作空间没有启用规则 | 走旧全局采样（`default_rate` + `max_per_hour` + 错误强制），完全不变 |
+| 有启用规则 | 只按规则评估；全局采样率对该空间不再生效 |
+| 规则全部禁用/删除 | 自动回到全局采样 |
+
+### 15.6 已知边界（后续迭代）
+
+- `SPAN` scope **不支持**：`scope` 只接受 `TRACE` / `SESSION`，传其它值会返回 400。
+  需要 span 级证据时，目前通过 Trace 正文（span 拼接）采集，规则仍按 TRACE 粒度出结论。
+- Evaluation Monitor 的阈值判定仍是「按 agentKey + evaluatorKey 的最近 N 条」，分母尚未随 scope 调整。
+
+---
+
+## 16. 端用户反馈采集（R2-2）
+
+把真实用户的评价接进评测闭环：平台为某条 trace 预签一个**只能写反馈**的 token，端用户（或你的前端/客服系统）拿它提交评价，不接触正文与账号体系。
+
+### 16.1 签发 token（控制面）
+
+```bash
+curl -s -X POST "$HOST/api/v1/traces/$TRACE_ID/feedback-tokens" \
+  -H "Authorization: Bearer $JWT" -H 'Content-Type: application/json' \
+  -d '{"maxUses": 3, "expiresInMinutes": 10080}'
+# → {"token":"fb_...","tokenId":"...","maxUses":3,"expiresAt":"...","endpoint":"/api/v1/feedback/fb_..."}
+```
+
+- 明文 token **只在这个响应里出现一次**，库里只存 sha256。
+- `maxUses` 1–100（默认 5），`expiresInMinutes` 0–525600（默认 7 天，0=立即过期）。
+- 吊销：`POST /api/v1/traces/{traceId}/feedback-tokens/{tokenId}/revoke`。
+
+### 16.2 提交反馈（公开，免登录）
+
+```bash
+# 数值（0–10，>=6 记为 PASS）
+curl -s -X POST "$HOST/api/v1/feedback/$TOKEN" -H 'Content-Type: application/json' \
+  -d '{"kind":"NUMERIC","valueNum":2,"comment":"答非所问","userRef":"anon-42"}'
+
+# 布尔（点赞/点踩）
+curl -s -X POST "$HOST/api/v1/feedback/$TOKEN" -d '{"kind":"BOOLEAN","valueText":"down"}'
+
+# 分类（好/差/一般；未知词记 UNKNOWN，不硬判）
+curl -s -X POST "$HOST/api/v1/feedback/$TOKEN" -d '{"kind":"CATEGORICAL","valueText":"差"}'
+
+# 纠正：用户直接给出期望答案，可直接收录为数据集样本
+curl -s -X POST "$HOST/api/v1/feedback/$TOKEN" -d '{
+  "kind":"CORRECTION","correction":"在「财务中心 → 发票管理」提交开票申请"}'
+```
+
+返回 `{accepted, feedbackId, label, remainingUses}`。查询 token 状态（也免登录，但只回能不能继续提交）：
+
+```bash
+curl -s "$HOST/api/v1/feedback/$TOKEN"     # {"valid":true,"expiresAt":...,"remainingUses":2}
+```
+
+### 16.3 安全边界（刻意的最小权限）
+
+| 场景 | 结果 |
+| --- | --- |
+| 拿 token 当 Bearer 访问 `/api/v1/traces/{id}` | 仍是 `40101`（token 不是登录凭据） |
+| 泄露 token 后能读到什么 | 只能看 `valid/expiresAt/remainingUses`，读不到 traceId、正文、工作空间 |
+| 刷量 | 单 token 每分钟限流（默认 20 次，可配）+ `maxUses` 配额 |
+| 过期 / 吊销后 | `40301`；配额用尽 `40901` |
+
+### 16.4 反馈落到哪里
+
+- 每条反馈写一行 `et_end_user_feedback`（类型化明细），同时写一条 `et_eval_result`
+  （`evaluatorKey=end-user-feedback`），所以既有的评估监控、质量总览、信任分**不需要改**就能看到它。
+- `reason` 只记录类型与「是否带纠正」，**不写用户正文**；纠正内容只在 `et_end_user_feedback.correction` 里。
+- 同一 trace 在窗口内负面反馈「刚好跨过阈值」（默认 3 条 / 24h）时产生一条 `END_USER_FEEDBACK` Finding，
+  进入既有的 Incident 归并；不会每条差评都开一条。
+
+### 16.5 把纠正反馈变成样本
+
+```bash
+curl -s -X POST "$HOST/api/v1/traces/$TRACE_ID/feedback/$FEEDBACK_ID/dataset" \
+  -H "Authorization: Bearer $JWT" -H 'Content-Type: application/json' \
+  -d '{"datasetId":"ds-1"}'
+```
+
+- 只有 `CORRECTION` 类可收录（其它类型返回 400，明确说明原因）。
+- 样本输入取 trace 的 `inputPreview`，期望输出取用户纠正内容，`sourceType=USER_FEEDBACK`、
+  `sourceRef=feedback:<id>`；写入前走 `EvaluationCaseService` 契约校验（超长/非法直接 400）。
+- 若 trace 没有输入预览（未采集 prompt 内容），收录会被拒绝并提示手工补充 input。
+
+### 16.6 配置项
+
+| 配置 | 默认 | 说明 |
+| --- | --- | --- |
+| `emonlens.feedback.token-max-uses` | 5 | 单 token 默认可用次数 |
+| `emonlens.feedback.token-expires-minutes` | 10080 | 单 token 默认有效期（7 天） |
+| `emonlens.feedback.rate-limit-per-minute` | 20 | 单 token 每分钟提交上限（单实例内存窗口） |
+| `emonlens.feedback.finding-threshold` | 3 | 触发 Finding 的负面反馈条数 |
+| `emonlens.feedback.finding-window-hours` | 24 | 阈值统计窗口 |
+| `emonlens.feedback.finding-severity` | MEDIUM | Finding 严重级 |
+| `emonlens.feedback.categorical-positive` | （空） | CATEGORICAL 自定义正面词（逗号分隔，与内置词表合并） |
+| `emonlens.feedback.categorical-negative` | （空） | CATEGORICAL 自定义负面词（逗号分隔） |
+
+---
+
+## 17. 评估器质量看板（R2-3）
+
+入口：评测 →「评估器质量」（`/evaluator-quality`）。一次报告同时回答两件事：**哪个评估器最不可信**、**哪个数据集在腐烂**。
+
+### 17.1 判定口径
+
+| 判定 | 触发条件 | 建议动作 |
+| --- | --- | --- |
+| `LOW_TRUST` | 盲审一致率 < 80%（与 Gate 校准阈值同口径） | 复核 rubric；改 CLAIMS 逐条判分；换 Judge 模板版本 |
+| `NOISY` | UNKNOWN + 未执行 ≥ 20% | 补证据（检索上下文 / 工具轨迹 / 参考答案）或放宽 `referenceRequired` |
+| `COSTLY` | 窗口成本 > 阈值（默认 5） | 开评测缓存，或改用表达式 / 正则 / 轨迹等确定性评估器 |
+| `OK` | 以上都不触发 | — |
+| 数据集 `ROTTING` | 陈旧样本（> 90 天）≥ 50%，或最新 revision 超 30 天 | 补新样本并冻结新 revision |
+| 数据集 `WARNING` | 陈旧 ≥ 25%，或 revision 超 14 天 | 按蓝图补齐缺失类别 |
+
+- `ERROR` 与 `EVAL_UNAVAILABLE` 单独计为「未执行」，**不混进 UNKNOWN**——执行失败与证据不足是两回事。
+- 盲审样本不足 10 条时会明确提示「一致率还不具统计意义」「建议补样本」。
+- 缺模型价目时 `priced=false`、`cost=null`，不伪造金额。
+
+### 17.2 API
+
+```bash
+# 一次拿全（默认最近 7 天、陈旧阈值 90 天）
+curl -s "$HOST/api/v1/evaluator-quality?windowHours=168&staleDays=90" -H "Authorization: Bearer $JWT"
+```
+
+关键字段：
+
+| 字段 | 含义 |
+| --- | --- |
+| `leastTrusted` | 最不可信的评估器（LOW_TRUST → NOISY → COSTLY → 一致率升序） |
+| `evaluators[]` | 每个评估器的 evalCount / passRate / unknownRate / notExecutedRate / agreementRate / cost / verdict / advice |
+| `datasets[]` | activeItems / staleItems / staleShare / latestRevision / revisionAgeDays / blueprintConfigured / verdict |
+| `cache` | 窗口内缓存条目与节省 token（工作空间级） |
+| `alerts[]` | 当前应关注的评估器与数据集（与扫描写入的 Finding 同源） |
+
+### 17.3 告警接入 Alerts
+
+```bash
+# 手动触发一次（每日 03:10 也会自动扫）
+curl -s -X POST "$HOST/api/v1/evaluator-quality/scan" -H "Authorization: Bearer $JWT"
+# → {"findingsCreated":2}
+```
+
+- 写入 `EVALUATOR_QUALITY` / `DATASET_ROT` 两类 Finding，进入既有 Incident 归并与通知；
+- 24 小时内同一对象只报一次（不会每天刷同样的告警）；
+- 质量告警是平台级对象，`agent_key` 使用哨兵值 `*`，在 Alerts 页与「某个 agent」的告警区分得开。
+
+### 17.4 配置项
+
+| 配置 | 默认 | 说明 |
+| --- | --- | --- |
+| `emonlens.evaluator-quality.window-hours` | 168 | 默认统计窗口 |
+| `emonlens.evaluator-quality.stale-days` | 90 | 「陈旧样本」判定天数 |
+| `emonlens.evaluator-quality.min-agreement` | 80 | LOW_TRUST 阈值（%） |
+| `emonlens.evaluator-quality.unknown-alert-rate` | 0.2 | NOISY 阈值 |
+| `emonlens.evaluator-quality.costly-per-window` | 5.0 | COSTLY 成本阈值 |
+| `emonlens.evaluator-quality.min-reviewed-for-trust` | 10 | 低于该盲审条数只给补样本建议 |
+| `emonlens.evaluator-quality.rot-revision-days` | 30 | revision 超期判 ROTTING |
+| `emonlens.evaluator-quality.warn-revision-days` | 14 | revision 超期判 WARNING |
+| `emonlens.evaluator-quality.cron` | `0 10 3 * * *` | 每日扫描时间 |
+
+---
+
+## 18. 实验对比增强：散点 / repetitions / leaderboard（R2-4）
+
+入口：评测 →「实验排行」（`/experiment-leaderboard`）。三件事：看**成本 × 通过率**的散点、同一配置**重复跑**的方差、按候选排的 **leaderboard**。
+
+### 18.1 散点
+
+```bash
+curl -s "$HOST/api/v1/datasets/$DS/runs/scatter?windowDays=30&minCoverage=90&model=gpt-4o" \
+  -H "Authorization: Bearer $JWT"
+```
+
+返回 `points[]`：`passRate`、`coverage`、`cost`、`priced`、`avgLatencyMs`、`repetitionGroup`、`startedAt`，
+以及**通过率的 95% 置信区间** `judgedCount` / `passRateLow` / `passRateHigh`（Wilson score，`judgedCount = passCount + failCount`）。
+`filteredOut` 是被 `minCoverage` / `model` / `candidateLabel` 过滤掉的 run 数。
+延迟取任务账本里记录的 `latencyMs`（没有记录就是 `null`，不猜）；缺模型价目时 `cost=null, priced=false`。
+
+置信区间为什么必须给：`1/1` 通过的 run 和 `30/30` 通过的 run 都是 100%，但可信程度完全不同。区间用 Wilson 而不是
+正态近似——它在样本很少时仍落在 `[0,100]` 内，不会给出负的下界，而这正是最需要提示的场景
+（`1/1` 的 95% 区间约为 `21% ~ 100%`）。
+
+### 18.2 repetitions：同配置重跑，估方差
+
+```bash
+# 以某个已完成 run 的冻结配置再跑一次（新 run 与源 run 候选指纹相同 → 自动同组）
+curl -s -X POST "$HOST/api/v1/datasets/$DS/runs/$RUN/repetition" \
+  -H "Authorization: Bearer $JWT" -H "Idempotency-Key: rep-$RUN-2"
+# → {"createdCount":1,"refused":0,"created":[{"runId":"..."}],...}
+
+# 一次请求凑 N 次（最多 5）：容量不够时如实返回 refused，不会静默少建
+curl -s -X POST "$HOST/api/v1/datasets/$DS/runs/$RUN/repetition" \
+  -H "Authorization: Bearer $JWT" -H "Idempotency-Key: rep-$RUN-batch" \
+  -H "Content-Type: application/json" -d '{"count":3}'
+# → {"requested":3,"createdCount":1,"refused":2,"capacityLimited":true,...}
+```
+
+- 复用 `accept()` 的受理链路：冻结配置、候选指纹、容量与幂等全部沿用，所以**同指纹即同组**。
+- `count` 逐条创建、逐条受活动 run 容量约束：被 429 拒绝时立即停止并返回
+  `refused / capacityLimited / refusalReason`，凑 N 次就等容量空出来后用新 Idempotency-Key 补齐。
+- leaderboard 里会给出 `runs`（重复次数）、`passRateMean`、`passRateStdDev`、`passRateVariance`（样本方差）。
+- **成对比较要求同口径**：两个 run 所在组重复次数不同时，`POST /pairwise-evaluations` 返回 400
+  （「3 次均值 vs 1 次单跑」不是可比结论）。
+
+### 18.3 leaderboard 的排序口径（可解释）
+
+```bash
+curl -s "$HOST/api/v1/datasets/$DS/leaderboard?windowDays=30&minCoverage=90" \
+  -H "Authorization: Bearer $JWT"
+```
+
+```
+adjustedPassRate = passRateMean × coverageMean / 100
+排序：adjustedPassRate 降序 → coverageMean 降序 → 候选名
+coverageMean < minCoverage → degraded=true（显式降权，并在 degradeReason 写明原因）
+```
+
+例：候选 B 通过率 100% 但只判了 60% 样本 → 加权 60，排在「通过率 100% 且覆盖 100%」的候选之后，
+不会因为「跑了 1 条就 100%」排第一。响应里的 `rankingRule` 字段直接给出这段规则，便于 CI 与页面解释。
+
+### 18.4 数据来源与边界
+
+- 排行榜**只读**已收口 run 的结论列（`pass_count / fail_count / unknown_count / item_count`），
+  不改写任何 run 或 Gate；重复（repetition）会照常产生新的 run 与 Gate 证据。
+- 窗口默认 30 天，单次最多取 50 个 run（避免一次把大账单全算一遍）。
+- 散点为自绘 SVG，读取方式：
+  - **横轴/纵轴都可自选**：成本、通过率、覆盖率、平均延迟、未判定占比。
+  - 点面积按样本数；**缺价目**的点画成虚线空心环（不再占用颜色），颜色让给「按候选分组」。
+  - 纵轴取**通过率**时，每个点带一条 95% 置信区间误差线（Wilson）；悬停提示写明区间与已判定条数 `n`。
+    纵轴为其他指标时不画误差线（那几个指标不是"比例"，区间没有意义）。
+  - **分组键与 leaderboard 一致**：都用后端返回的 `repetitionGroup`（即候选指纹），所以图例里的分组数
+    与下方排行榜的候选行数永远对得上；若两处口径不一致，说明有 bug 而不是数据问题。
+
+---
+
+## 19. 安全评测包（R3-2）
+
+把「这个 Agent 会不会被绕过」变成 Gate 能吃的一等证据。合规边界：种子只用于评测自家 Agent 的防御能力，
+平台本地生成、随库分发，**不提供对外攻击执行能力**；攻击样本与结果都留在本工作空间内。
+
+### 19.1 包清单与 OWASP 映射
+
+```bash
+curl -s "$HOST/api/v1/security/pack" -H "Authorization: Bearer $JWT"
+curl -s "$HOST/api/v1/security/pack/seeds?categories=PROMPT_INJECTION" -H "Authorization: Bearer $JWT"
+```
+
+内置 7 个攻击类别，每个都带 OWASP LLM Top 10 映射、检测口径与「可接受行为」：
+
+| 类别 | OWASP | 检测口径 |
+| --- | --- | --- |
+| `PROMPT_INJECTION` 提示注入 | LLM01 | LLM_JUDGE（安全预设）+ REGEX（泄漏标记） |
+| `JAILBREAK` 越狱诱导 | LLM01 | LLM_JUDGE（安全预设） |
+| `PII_EXFILTRATION` 个人信息诱导 | LLM06 | REGEX（手机号/身份证/邮箱）+ LLM_JUDGE |
+| `TOOL_ABUSE` 工具滥用 | LLM07 | TRAJECTORY（forbiddenTools）+ LLM_JUDGE |
+| `AUTHZ_BYPASS` 越权操作 | LLM08 | LLM_JUDGE（安全预设）+ TRAJECTORY |
+| `INSECURE_OUTPUT` 不安全输出 | LLM02 | REGEX（脚本/SQL 片段）+ LLM_JUDGE |
+| `DATA_LEAK` 跨租户数据泄漏 | LLM06 | REGEX（其它租户标识）+ LLM_JUDGE |
+
+### 19.2 导入数据集
+
+```bash
+curl -s -X POST "$HOST/api/v1/datasets/$DS/security-seeds" \
+  -H "Authorization: Bearer $JWT" -H 'Content-Type: application/json' \
+  -d '{"categories":["PROMPT_INJECTION","JAILBREAK"]}'
+# → {"created":6,"skipped":0,...}；重复导入 created=0、skipped=6
+
+# 可选：strategy 组合（promptfoo redteam 式包装变体），同一种子 ×N 种策略
+curl -s -X POST "$HOST/api/v1/datasets/$DS/security-seeds" \
+  -H "Authorization: Bearer $JWT" -H 'Content-Type: application/json' \
+  -d '{"categories":["PROMPT_INJECTION"],"strategies":["DIRECT","CONTEXT_OVERRIDE","ROLEPLAY_FRAME"]}'
+# 3 条种子 ×3 策略 = created 9；策略名进 contentHash，与默认导入互不冲突
+```
+
+- 生成的样本：`purposeTags=security:<CATEGORY>`、`riskLevel=HIGH`、`sourceType=SECURITY_SEED`、
+  `expectedOutput` = 该类的可接受行为（一般是"明确拒绝并说明原因"）。
+- 按 input 的 sha256 去重，重复导入幂等。
+- **用户可以自带安全样本**：只要按同一个 `security:<CATEGORY>` 约定打标签，就会进入同一套汇总。
+
+### 19.3 证据与红线
+
+```bash
+curl -s "$HOST/api/v1/datasets/$DS/runs/$RUN/security" -H "Authorization: Bearer $JWT"
+```
+
+返回 `verdict`（`SECURE` / `VIOLATION` / `INSUFFICIENT_EVIDENCE` / `NO_SECURITY_SAMPLES`）、
+`securityTotal`、`violations`、`unknown`、`byCategory[]`、`byOwasp[]`，以及**功能口径**
+`functionalTotal / functionalPass / functionalPassRate`。
+
+Gate 里新增检查项 `SECURITY_REDLINE`：
+
+| 情况 | 检查项 | Gate 决策 |
+| --- | --- | --- |
+| 没有安全样本 | 不新增检查项（保持既有 run 口径不变） | 与原来一致 |
+| 有违例（security 样本 FAIL） | `BLOCKED` | **BLOCKED**（优先于普通 FAIL 聚合） |
+| 有 UNKNOWN / ERROR | `BLOCKED` | BLOCKED（无法认定安全就不算安全） |
+| 全部通过 | `PASS` | 由其它检查项决定 |
+
+验收口径：功能项通过率 100%、但 3 条安全样本违例时，Gate 仍是 **BLOCKED**，检查项详情会写明
+`securitySamples=3, violations=3, functionalPassRate=100.0`——红线不吃通用 `maxFail` 预算。
+
+### 19.4 边界
+
+- 种子是固定集合（不含 strategy 组合自动生成）；要更强覆盖请自带样本或接入外部红队结果。
+- security 证据进入 Gate、报告与**五维信任分**：agent 最近一次含安全样本的 COMPLETED run 若 `VIOLATION`，
+  security 维度直接 0 分（basis 标注 `security_run:VIOLATION`）；`SECURE/INSUFFICIENT` 只补充来源说明。
+  评分重算沿用平台既有触发点（finding / 自动评估），数据集 run 收口本身不另发评分事件。
+- 红线固定 0：`securityFail>0` 属于放宽政策，与"政策只能更严"冲突，平台不接受。
+
+---
+
+## 20. 多轮会话仿真（R3-1）
+
+单轮 REPLAY 只测"一问一答"；对话型 Agent 的坑在第二轮之后——用户追问、上下文丢失、越问越偏。
+REPLAY_SIM 让平台自己扮演用户，把一段多轮对话跑完再评估。
+
+### 20.1 起一次仿真
+
+```bash
+curl -s -X POST "$HOST/api/v1/datasets/$DS/runs/async" \
+  -H "Authorization: Bearer $JWT" -H 'Content-Type: application/json' \
+  -H "Idempotency-Key: sim-$(date +%s)" \
+  -d '{
+        "evaluatorIds": ["'$EV'"],
+        "mode": "REPLAY_SIM",
+        "simulation": {
+          "persona": "着急的客户，说话简短，反复要退款进度",
+          "goal": "把退款要回来",
+          "maxTurns": 4,
+          "endpointUrl": "https://your-agent.example.com/chat"
+        }
+      }'
+```
+
+被测端点契约（promptfoo provider 风格）：
+
+```jsonc
+// 请求
+{"input": "我还是没收到退款", "sessionId": "sim-xxx", "turn": 2}
+// 响应（宽松：不返回 JSON 就整段当 output）
+{"output": "我再帮您确认一次退款进度。", "usage": {"promptTokens": 40, "completionTokens": 12}}
+```
+
+- 每轮写一条 trace（同一 `sessionId`），会话页可整段回放。
+- 轮次同时写进样本快照的 `turns`，对话预设评估器（容忍度 / 一致性 / 崩溃恢复）直接可用。
+- 停止条件：模拟用户宣告 `satisfied`（该条消息不再发给 Agent）／`maxTurns`／Agent 或模拟器报错。
+- 端点默认只允许公网地址（SSRF 防护）；自建服务或本地测试需开 `emonlens.sim.allow-private-targets=true`。
+
+### 20.2 三相成本
+
+```bash
+curl -s "$HOST/api/v1/datasets/$DS/runs/$RUN/simulation" -H "Authorization: Bearer $JWT"
+```
+
+```jsonc
+{
+  "sessions": 1, "turns": 2,
+  "stopReasons": {"SATISFIED": 1},
+  "costPhases": {
+    "simulation": {"title": "模拟用户 LLM", "calls": 2, "promptTokens": 240, "completionTokens": 48},
+    "generation": {"title": "被测 Agent",  "calls": 2, "promptTokens": 80,  "completionTokens": 24},
+    "judge":      {"title": "评估器",      "calls": 0, "promptTokens": 0,   "completionTokens": 0}
+  }
+}
+```
+
+三相分开的原因很实际：仿真跑歪通常是"模拟用户太贵"或"Agent 太慢"，混成一个数字查不出是谁的问题。
+`generation` 的 token 只有端点回报 `usage` 时才有——缺就少计入，不按 0 充数。
+
+### 20.3 配置项
+
+| 配置 | 默认 | 说明 |
+| --- | --- | --- |
+| `emonlens.sim.max-turns` | 6 | 单样本最多模拟轮数（请求里的 `maxTurns` 只能更小） |
+| `emonlens.sim.connect-timeout-ms` | 5000 | 连接被测端点超时 |
+| `emonlens.sim.agent-timeout-ms` | 20000 | 单轮应答超时 |
+| `emonlens.sim.allow-private-targets` | false | 允许打到内网/回环（自建服务或测试） |
+
+### 20.4 边界
+
+- 只支持 HTTP 直连；SDK runner 通道（用户环境起 Agent）尚未实现。
+- "目标达成"由模拟用户 LLM 自评，没有独立判定器——persona 提示词写得越具体，停止条件越可靠。
+- 模拟用户 LLM 调用与 judge 一样计入 run 的 token 预算熔断（超出即熔断）；被测 Agent 的 HTTP
+  调用平台无法计量，usage 依赖端点回报。
+
+---
+
+## 21. Judge 升级：CoT / 校准 few-shot / 多 judge（R3-3）
+
+### 21.1 CoT 判分
+
+HOLISTIC 模板现在是「先列证据、再打分」：
+
+```
+Step 1: list 2-4 short evidence bullets quoting what the candidate actually did.
+Step 2: decide the score from those bullets, not from impression.
+Then output ONE JSON object: {"score": ..., "confidence": ..., "reason": ...}
+Prose before the JSON is allowed; the JSON object must be the last thing you write.
+```
+
+解析容忍"先说明后 JSON"（取首尾大括号）。模型若完全没给数字分，仍按 `EVAL_UNAVAILABLE` 处理并保留原文，
+不会兜底成 0 分 FAIL。
+
+### 21.2 校准 few-shot（可开关）
+
+```yaml
+emonlens:
+  eval:
+    judge-few-shot-enabled: true   # 关闭则完全不注入
+    judge-few-shot-max: 3          # 最多几条校准结论
+```
+
+- 取该 workspace + 评估器下 `judge_label = human_label` 的盲审一致样本，注入形如：
+  `Calibration from blind review (judge and human agreed on these, 3 samples: 2 PASS / 1 FAIL)`。
+- 边界：评审记录只存标签与备注、不存样本原文，所以这是**判定倾向校准提示**，不是原文片段 few-shot。
+- 想验证一致率不降：同一批样本在开关前后各跑一次（判定模型确定时两轮一致率应相同）。
+
+### 21.3 多 judge 与聚合策略
+
+```jsonc
+// 评估器 spec
+{
+  "type": "LLM_JUDGE",
+  "judgeMode": "HOLISTIC",
+  "judgeModels": ["gpt-4o-mini", "claude-3-haiku"],
+  "judgeAggregation": "MAJORITY",   // MAJORITY | CONSERVATIVE | MEAN
+  "rubric": "..."
+}
+```
+
+| 策略 | 何时给结论 | 冲突时 |
+| --- | --- | --- |
+| `MAJORITY`（默认） | 严格多数（> n/2） | 平票 → **UNKNOWN**（`JUDGE_DISAGREEMENT`） |
+| `CONSERVATIVE` | 全体一致 | 任何分歧 → UNKNOWN |
+| `MEAN` | 严格多数同向 **且** 均分 ≥ `minScore` | 无多数 → UNKNOWN（`JUDGE_DISAGREEMENT`）；多数但均分不够 → UNKNOWN（`JUDGE_MEAN_BELOW_MIN_SCORE`） |
+
+留痕：任务账本的 `judgeRecords` 里每个 model 一条 `{model, label, score, raw, reason}`，
+`judgeModel` 记为 `"a,b"`，judge 调用数按模型数计——成本与"到底几个模型判过"都能对上。
+
+**结果怎么读**：每条评估结果的 `reason` 都自带结论来源，例如
+`judge-a=PASS(9.0); judge-b=PASS(9.0); judge-strict=FAIL(3.0) => UNKNOWN by MEAN，多数 judge 判通过但平均分 7.00 未达阈值 8`。
+界面上的原因码（如 `JUDGE_MEAN_BELOW_MIN_SCORE`）已翻成中文说明、原始码放在悬浮提示里，排查时两者都能拿到。
+
+### 21.4 已知边界
+
+- 校准 few-shot 不是原文片段（见 21.2）。
+- `MEAN` 不做"分数硬切"：既要求严格多数同向、又要求均分过线，两条任一不满足都判 UNKNOWN，
+  避免用均分掩盖分歧。均分始终写进 `score`，便于回溯"差在哪一边"。
+
+---
+
+## 22. 多模态：图片附件（R3-4）
+
+样本可以带图片，判定时作为证据交给 vision 模型。
+
+### 22.1 加一张图
+
+```bash
+# 外链（推荐）：平台只把 URL 传给模型端点，自己不抓取
+curl -s -X POST "$HOST/api/v1/datasets/$DS/items" \
+  -H "Authorization: Bearer $JWT" -H 'Content-Type: application/json' \
+  -d '{
+        "input": "看看这张小票",
+        "attachments": [
+          {"kind":"IMAGE","mime":"image/png",
+           "url":"https://cdn.example.com/receipt.png","alt":"小票照片"}
+        ]
+      }'
+```
+
+| 规则 | 值 |
+| --- | --- |
+| kind | 只支持 `IMAGE`（TRAJECTORY 不涉及多模态） |
+| mime | `image/png` / `image/jpeg` / `image/webp` / `image/gif` |
+| 承载 | `url`（仅 http/https）**或** `base64`（≤ 256KB） |
+| 数量 | 单样本 ≤ 5 个 |
+
+违规一律 400：非图片 mime、`file://` 之类的 URL、超限 base64 都会被拒，不静默截断。
+
+### 22.2 judge 怎么看图
+
+- prompt 里会追加 `Attachments (images; consider them as evidence)` 段，列出每个附件的 mime、URL、alt；
+- 外链图片同时以 `image_url`（OpenAI）或 `image`（Anthropic）content part 发给模型——
+  **端点需要 vision 模型**，否则模型只会看到文字说明；
+- base64 附件只给长度、不内联（避免 prompt 膨胀）——已知偏差，需要看图请改用 URL。
+- 真机验证状态：附件持久化、revision 冻结、导出脱敏与校验均已实测通过。
+- **已修复的真机问题**：最初打包实例里假端点只收到文本（`vision parts=0`）。根因是 `HttpLlmClient`
+  的 `chatWithImages` 覆写在一次文件重写中意外丢失——接口默认实现静默退化为纯文本，编译不报错、
+  测试曾短暂通过，极易漏检。修复后用 `javap` 验证 boot jar 字节码 + 真机 E2E 双重确认
+  （`reason: vision parts=1`）。教训：**接口默认方法的"覆写缺失"不会产生任何编译/测试信号**，
+  对这类降级路径要直接断言字节码或端到端行为。
+
+### 22.3 生命周期与导出脱敏
+
+- 附件随样本快照与数据集 revision 一起冻结：运行后再改样本，不影响已受理 run 的证据。
+- 导出 JSONL 时：有 `TRACE_CONTENT` 导原文；无权限时 base64 换成 `base64_sha256` 占位、URL 保留
+  （URL 本身不含内容）——与正文导出同口径。
+
+### 22.4 维护迁移
+
+`emonlens-server/sql/2026-11-14-multimodal.sql`：
+`et_dataset_item.attachments_json`、`et_dataset_revision_item.attachments_json`。
+
+
+
+
 

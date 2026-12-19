@@ -101,6 +101,7 @@ public class DatasetController {
     private final DatasetRevisionService revisionService;
     private final EvalTaskService evalTaskService;
     private final DatasetRevisionMapper revisionMapper;
+    private final io.emonlens.server.engine.eval.AttachmentPolicy attachmentPolicy;
     private final DatasetRevisionItemMapper revisionItemMapper;
     private final JudgeReviewMapper judgeReviewMapper;
     private final DatasetHealthSnapshotMapper healthSnapshotMapper;
@@ -140,6 +141,8 @@ public class DatasetController {
         private Object retrievalContext;
         /** JSON 数组：期望工具 */
         private Object expectedTools;
+        /** JSON 数组：多模态附件（IMAGE：url 或 base64） */
+        private Object attachments;
         /** JSON 数组：多轮会话 */
         private Object turns;
         /** JSON 对象：样本级 must/mustNot */
@@ -173,6 +176,24 @@ public class DatasetController {
         private String model;
         /** 可选：Gate 成本上限（按 model price 估算）；超出时 Gate FAIL，无法计价时 BLOCKED */
         private java.math.BigDecimal maxCost;
+        /** R1-3：绑定 prompt 版本（version 优先；只给 name 时按 label 解析，缺省 production） */
+        private String promptName;
+        private Integer promptVersion;
+        private String promptLabel;
+        /** R1-4：CI 基线标签（如 baseline）与触发提交号 */
+        private String runLabel;
+        private String commitSha;
+        /**
+         * R3-1：REPLAY_SIM 的仿真配置。
+         * persona / goal / maxTurns / endpointUrl / model / temperature；requried endpointUrl。
+         */
+        private Map<String, Object> simulation;
+    }
+
+    @Data
+    public static class RunLabelRequest {
+        /** 置空即摘除标签 */
+        private String runLabel;
     }
 
     @Data
@@ -220,16 +241,29 @@ public class DatasetController {
         }).collect(Collectors.toList()));
     }
 
-    /** 轻量实验列表：质量总览等聚合页不需要加载全部样本。 */
+    /** 轻量实验列表：质量总览等聚合页不需要加载全部样本。可按 runLabel 过滤（如 baseline）。 */
     @GetMapping("/{id}/runs")
     @RequiresPermission(Permissions.DATASET_QUERY)
-    public ApiResult<List<DatasetRunEntity>> runs(@PathVariable String id) {
+    public ApiResult<List<DatasetRunEntity>> runs(@PathVariable String id,
+                                                  @RequestParam(required = false) String label) {
         requireOwned(id);
         List<DatasetRunEntity> runs = datasetRunMapper.selectList(Wrappers.<DatasetRunEntity>lambdaQuery()
                 .eq(DatasetRunEntity::getDatasetId, id)
+                .eq(label != null && !label.isBlank(), DatasetRunEntity::getRunLabel, label)
                 .orderByDesc(DatasetRunEntity::getStartedAt));
         enrichRuns(runs);
         return ApiResult.ok(runs);
+    }
+
+    /** 打 / 摘 CI 基线标签（R1-4）：同一数据集的 baseline 只保留最近一次设置的那条。 */
+    @PostMapping("/{id}/runs/{runId}/label")
+    @RequiresPermission(Permissions.EVALUATION_RUN)
+    @Audit(action = "dataset.run.label", resourceType = "dataset")
+    public ApiResult<Map<String, Object>> labelRun(@PathVariable String id, @PathVariable String runId,
+                                                   @RequestBody RunLabelRequest request) {
+        DatasetEntity dataset = requireOwned(id);
+        return ApiResult.ok(datasetRunService.labelRun(dataset.getWorkspaceId(), id, runId,
+                request == null ? null : request.getRunLabel()));
     }
 
     @PostMapping
@@ -239,9 +273,18 @@ public class DatasetController {
         if (request.getDatasetKey() == null || request.getDatasetKey().isBlank()) {
             throw new EmonLensException(ErrorCode.BAD_REQUEST, "datasetKey is required");
         }
+        String datasetKey = request.getDatasetKey().trim();
+        // 先查重：重复 key 是用户能理解的冲突（双击「创建」就会遇到），不能落到 500 internal error
+        Long duplicated = datasetMapper.selectCount(Wrappers.<DatasetEntity>lambdaQuery()
+                .eq(DatasetEntity::getWorkspaceId, CurrentContext.require().getWorkspaceId())
+                .eq(DatasetEntity::getDatasetKey, datasetKey));
+        if (duplicated != null && duplicated > 0) {
+            throw new EmonLensException(ErrorCode.CONFLICT,
+                    "数据集 key 已存在：" + datasetKey + "，请换一个，或直接打开已有数据集");
+        }
         DatasetEntity entity = new DatasetEntity();
         entity.setWorkspaceId(CurrentContext.require().getWorkspaceId());
-        entity.setDatasetKey(request.getDatasetKey().trim());
+        entity.setDatasetKey(datasetKey);
         entity.setDescription(request.getDescription());
         entity.setCreatedAt(LocalDateTime.now());
         entity.setUpdatedAt(LocalDateTime.now());
@@ -397,6 +440,7 @@ public class DatasetController {
         String expectedToolsJson = evaluationCaseService.toJson(request.getExpectedTools());
         String turnsJson = evaluationCaseService.toJson(request.getTurns());
         String expectationsJson = evaluationCaseService.toJson(request.getExpectations());
+        String attachmentsJson = attachmentPolicy.normalize(request.getAttachments());
         boolean hasV2 = io.emonlens.server.engine.eval.EvaluationCaseService.hasV2Fields(
                 retrievalJson, expectedToolsJson, turnsJson, expectationsJson);
         int schemaVersion = evaluationCaseService.effectiveSchemaVersion(
@@ -414,6 +458,7 @@ public class DatasetController {
         item.setExpectedToolsJson(expectedToolsJson);
         item.setTurnsJson(turnsJson);
         item.setExpectationsJson(expectationsJson);
+        item.setAttachmentsJson(attachmentsJson);
         item.setPurposeTags(request.getPurposeTags());
         item.setRiskLevel(request.getRiskLevel() == null || request.getRiskLevel().isBlank()
                 ? "UNASSIGNED" : request.getRiskLevel());
@@ -689,7 +734,8 @@ public class DatasetController {
                 request.getSystemPrompt(), request.getModel(), request.getCandidateLabel(),
                 request.getCandidateFingerprint(), request.getMaxExternalCalls(),
                 request.getMaxTokens(), request.getReviewMode(), request.getSuiteId(),
-                idempotencyKey, request.getMaxCost());
+                idempotencyKey, request.getMaxCost(), promptRefOf(request),
+                request.getRunLabel(), request.getCommitSha(), request.getSimulation());
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("runId", result.getRun().getId());
         payload.put("status", result.getRun().getStatus());
@@ -697,6 +743,16 @@ public class DatasetController {
         payload.put("run", result.getRun());
         return ResponseEntity.status(result.isCreated() ? HttpStatus.ACCEPTED : HttpStatus.OK)
                 .body(ApiResult.ok(payload));
+    }
+
+    /** 同步 / 异步入口共用的 prompt 引用解析：只给 name 时按 label（缺省 production）解析。 */
+    private io.emonlens.server.engine.prompt.PromptService.PromptRef promptRefOf(RunExperimentRequest request) {
+        if (request.getPromptName() == null || request.getPromptName().isBlank()) {
+            return null;
+        }
+        return new io.emonlens.server.engine.prompt.PromptService.PromptRef(
+                request.getPromptName().trim(), request.getPromptVersion(),
+                request.getPromptLabel(), null);
     }
 
     /** 旧同步入口：保留原响应形状；试点模式拒绝新评测并指向异步入口。 */

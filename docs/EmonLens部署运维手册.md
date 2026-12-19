@@ -52,7 +52,11 @@ curl -s http://localhost:8300/actuator/health
 
 首次启动自动完成：
 
-1. MySQL 初始化执行 `emonlens-server/sql/emonlens-mysql.sql`（64 张表 + 系统种子：工作空间/RBAC/菜单/admin/通知模板，**不含演示业务数据**）。
+1. MySQL 初始化执行 `emonlens-server/sql/emonlens-mysql.sql`（一次性建好全部表，当前 74 张，附系统种子：工作空间/RBAC/菜单/admin/通知模板，**不含演示业务数据**）。
+   - **新建库只跑这一个脚本**，不要再叠加 `sql/migrations/`：迁移是给既有库升级用的，且刻意不幂等（重复列会直接报错中止）。
+   - 因此基线必须自包含当前全部 schema。改动表结构时**基线要同步改**，否则新装库会在运行期报 `Unknown column`——
+     这类问题 H2 单测发现不了（已实测：基线曾缺 `evaluator_type`、`judge_records_json`、`attachments_json`）。
+   - 基线已在真实 **MySQL 8.0.46** 上验证：脚本零报错建 74 张表，应用启动无 SQL 错误，发布门禁 125/125 连跑两次。
 2. 应用以 `prod` profile 启动，**启动门禁（SecurityGateRunner）** 校验：
    - `EMONLENS_JWT_SECRET` 非空且 ≥16 字符；
    - `EMONLENS_INGEST_KEY` 不得为 `dev-trust-key-001`（升级库中的历史 dev key 会被自动禁用）；
@@ -96,7 +100,7 @@ docker tag emonlens/server:0.1.0 emonlens/server:latest   # 可选
 
 ```bash
 make dist
-# 产物：emonlens-dist/target/emonlens-0.1.0-bin.tar.gz（约 31MB）
+# 产物：emonlens-dist/target/emonlens-0.2.0-bin.tar.gz（约 31MB）
 ```
 
 前置：**JDK/JRE 11+**、**MySQL 8.0**（utf8mb4）。分发件不含数据库。
@@ -113,7 +117,8 @@ emonlens-0.1.0/
 ├── sql/emonlens-starrocks.sql     可选：span 数据面 OLAP
 ├── sdk/                   Python SDK wheel/sdist
 ├── scripts/smoke.sh        13 项发布冒烟
-├── scripts/verify_all.py   84 项全功能黑盒验证
+├── scripts/verify_all.py   全功能黑盒验证（含 SDK 评测通道与文档示例），通过数在结尾打印
+├── scripts/smoke_endpoints.py  GET 端点冒烟：逐个打一遍查 5xx，并如实标注"哪些没法验证"
 ├── docs/                  设计文档与操作手册
 ├── VERSION
 └── README.md
@@ -156,7 +161,55 @@ bin/emonlens.sh stop       # SIGTERM 优雅停机（刷 ingest 队列）
 | 后台线程 | `EMONLENS_WORKER_ENABLED` | 同左 |
 | 启动门禁 | prod profile 校验 | 同左（脚本在启动前先做一遍同口径校验，报错更早） |
 
-### 3.4 systemd 托管（推荐）
+### 3.4 复用既有 MySQL 实例（例如机器上已有一个共享的元数据库）
+
+Compose 会自带一个 `emonlens-mysql`。如果已经有共享 MySQL 实例（下面以容器 `<共享MySQL容器名>` 为例），
+直接复用即可，不必再起一个库：
+
+```bash
+# 1) 建库与专用账号（不要在共享实例上用 root 跑业务）
+docker exec -e MYSQL_PWD='<root密码>' <共享MySQL容器名> mysql -uroot -e "
+  CREATE DATABASE IF NOT EXISTS emonlens DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+  CREATE USER IF NOT EXISTS 'emonlens'@'%' IDENTIFIED BY '<业务密码>';
+  GRANT ALL PRIVILEGES ON emonlens.* TO 'emonlens'@'%'; FLUSH PRIVILEGES;"
+
+# 2) 应用基线 schema（一次性，74 张表；见 §2 的说明：基线必须自包含）
+docker exec -i -e MYSQL_PWD='<业务密码>' <共享MySQL容器名> \
+  mysql -uemonlens --default-character-set=utf8mb4 emonlens < emonlens-server/sql/emonlens-mysql.sql
+
+# 3) 起应用容器，指向该实例（网络用该 MySQL 容器所在的网络）
+docker run -d --name emonlens-server --restart unless-stopped --network <该MySQL所在网络> -p 8300:8300 \
+  -e SPRING_DATASOURCE_URL="jdbc:mysql://<共享MySQL容器名>:3306/emonlens?useUnicode=true&characterEncoding=UTF-8&useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true" \
+  -e SPRING_DATASOURCE_USERNAME=emonlens -e SPRING_DATASOURCE_PASSWORD='<业务密码>' \
+  -e EMONLENS_SECURITY_MODE=dev -e EMONLENS_JWT_SECRET='<固定随机串，换掉会导致已签发 token 全部失效>' \
+  -v "$PWD/emonlens-server/target/emonlens-server-0.2.0.jar:/app/app.jar:ro" \
+  maven:3.9-eclipse-temurin-17 java -jar /app/app.jar
+```
+
+首次启动较慢（要连库、建连接池、跑一次信任分兜底重算），实测本机负载较高时约 8 分钟才 `health=UP`，
+不是卡死；`docker logs -f emonlens-server` 看到 `Started EmonLensServer` 即可。
+
+### 3.5 把别处的数据迁进来
+
+| 来源 | 做法 |
+| --- | --- |
+| **另一个 MySQL 里的 emonlens 库**（老实例） | `docker exec <旧实例容器> mysqldump -uroot -p<密码> --single-transaction --routines emonlens > emonlens.sql`，再 `docker exec -i -e MYSQL_PWD=<业务密码> <共享MySQL容器名> mysql -uemonlens emonlens < emonlens.sql` |
+| **没跑过平台、但有本地 Agent 会话**（如 DeepSeek Harness） | 用 SDK 的 DSH 桥接回放：`emonlens-dsh-sync --host http://127.0.0.1:8300 --ingest-key tk-...`（一轮对话一条 trace，重放幂等） |
+| **只想搬配置**（评估器/规则/模型价格/dataset） | 优先用页面导出或 API 逐项重建；跨库直接搬表容易与 `workspace_id` 不一致 |
+
+迁完核对（应与上报数一致）：
+
+```sql
+SELECT COUNT(*) FROM et_trace_summary;                 -- trace 数
+SELECT COUNT(DISTINCT trace_id), COUNT(*) FROM et_span_event;  -- span 覆盖的 trace 数与 span 总数
+SELECT agent_key, COUNT(*) FROM et_trace_summary GROUP BY agent_key;  -- 按 Agent 分布
+```
+
+> 注意：入库是异步装配的，刚导完立刻查会偏小，等一会再查。同一 `traceId+spanId` 会被服务端去重，
+> 所以重复导入不会翻倍；反过来，如果「上报数 > 入库数」，先怀疑源数据里有重复的 span（例如同一条
+> `tool/result` 事件被记录两次），而不是丢了。
+
+### 3.6 systemd 托管（推荐）
 
 ```ini
 # /etc/systemd/system/emonlens.service
@@ -259,6 +312,13 @@ docker compose logs mysql # 数据库日志
 
 - **tar.gz 部署的升级**：先备份数据库；替换 `lib/emonlens-server-*.jar` 与 `docs/`；
   如版本带增量 SQL，先按迁移脚本说明执行；然后 `bin/emonlens.sh restart`。
+
+> **写新增列时避开 MySQL 8 保留字**：`deterministic`、`groups`、`rank` 等不加反引号会报 1064，并让整个脚本中止
+> （H2 不会报）。曾经因此让全新部署只建到 67/74 张表，这也是为什么部署基线必须在真库上验一遍。
+>
+> 光给列加反引号不够——**Java 属性名也不能用保留字**：MyBatis-Plus 在属性名与列名不一致时会生成
+> ``SELECT ... col AS property`` 这样的别名，属性名是保留字时同一条 SQL 照样报 1064，而且只在读路径上炸。
+> 实测就是这样：改完列名后页面 Diff 仍失败，直到把属性一起改名（对外 JSON 键保持不变）。
   不要只替换 jar 而跳过 schema 变更。
 
 ### 6.1 用户试点环境（V1.0 最小重构）
@@ -315,6 +375,15 @@ docker compose logs mysql # 数据库日志
   mysql -u<user> -p <db> < emonlens-server/sql/migrations/2026-11-16-eval-cache.sql
   mysql -u<user> -p <db> < emonlens-server/sql/migrations/2026-11-23-dataset-synthesis.sql
   mysql -u<user> -p <db> < emonlens-server/sql/migrations/2026-11-30-dataset-item-hash-index.sql
+  # 0.2.0：Playground 矩阵 / prompt 版本绑定 / CI 基线（含 SDK 评测器任务类型列）
+  mysql -u<user> -p <db> < emonlens-server/sql/migrations/2026-12-07-eval-task-type.sql
+  mysql -u<user> -p <db> < emonlens-server/sql/migrations/2026-11-10-playground-matrix-prompt-binding.sql
+  # R2-1：评估规则 v2（规则对象 / 命中账本 / Rewind 作业 / eval_result 增列）
+  mysql -u<user> -p <db> < emonlens-server/sql/migrations/2026-11-11-eval-rule-v2.sql
+  # R2-2：端用户反馈（预签 token / 类型化反馈）
+  mysql -u<user> -p <db> < emonlens-server/sql/migrations/2026-11-12-end-user-feedback.sql
+  # R3-3：评估结果结论原因码落库（JUDGE_DISAGREEMENT / JUDGE_MEAN_BELOW_MIN_SCORE 等）
+  mysql -u<user> -p <db> < emonlens-server/sql/migrations/2026-11-06-eval-result-reason-code.sql
   ```
 
   脚本均可重复执行；pilot 脚本开头会输出重复明细预检，若返回行或唯一键创建失败，
@@ -334,6 +403,14 @@ docker compose logs mysql # 数据库日志
 | `/actuator/health` 503 | MySQL 未就绪或连接数耗尽；`docker compose logs mysql` |
 | 页面 404 | 前端产物未内嵌：`make build` 后重新打包，或 compose `--build` |
 | **中文全是乱码**（工作空间名/菜单/角色/通知模板） | 种子数据被双重编码。`sql/emonlens-mysql.sql` 必须以 `SET NAMES utf8mb4;` 开头——MySQL 官方 CLI 的 `character_set_client` 默认 latin1，docker-entrypoint 用它加载 init 脚本时会把 UTF-8 字节当 latin1 再转存。确认存在该行后 `docker compose down -v && make up` 重建卷；校验：`docker exec emonlens-mysql mysql -uroot -p emonlens -N -e "SELECT HEX(name) FROM et_workspace"`，正确值为 `E9BB98E8AEA4...`（单次编码）而非 `C3A9C2BB...`（双重编码） |
+| **「调用链路」打开很慢** | 先看 `/api/v1/dashboard/usage?window=7d` 的耗时（浏览器 Network 或 curl 计时）。这条曾经是 7.5 秒：① 后端把窗口内所有 span 逐行取回内存再求和——已下推为 `SUM() GROUP BY trace_id`；② token 列不在索引里导致全表回表——已加覆盖索引 `idx_span_token_cover`；③ 前端把 5 个筛选下拉的请求串行 await 在列表之前——已改为列表先出、候选并行补。改后：7d 155ms、30d 450ms（7.3 万 span / 1300 trace）。若是新库仍慢，先确认迁移 `2026-11-25-span-token-cover-index.sql` 已应用 |
+
+### 7.1 用量/成本聚合为什么这样查
+
+`/dashboard/usage` 的时间窗聚合走两条路：trace 级指标读 `et_trace_summary`（有 `idx_trace_ws_start`），
+token 级指标读 `et_span_event` 并在 SQL 里 `SUM() GROUP BY trace_id`（走覆盖索引）。
+**不要**改成"把 span 全部查出来再在 Java 里累加"——那是改造前的写法，10 万级 span 就是秒级到十秒级；
+判断有没有退化，可以看 `sumTokensByTraceIds` 是否仍然只回每个 trace 一行。
 
 ## 8. 本地开发约定
 

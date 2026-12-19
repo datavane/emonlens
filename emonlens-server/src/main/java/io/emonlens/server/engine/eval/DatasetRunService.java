@@ -70,6 +70,7 @@ public class DatasetRunService {
     private final HttpLlmClient llmClient;
     private final DatasetRunCredentialStore credentialStore;
     private final EvalTaskService evalTaskService;
+    private final io.emonlens.server.engine.prompt.PromptService promptService;
     private final ObjectMapper objectMapper;
     private final EmonLensProperties properties;
     private final PlatformTransactionManager transactionManager;
@@ -116,6 +117,42 @@ public class DatasetRunService {
                                String candidateLabel, String candidateFingerprint,
                                Integer maxExternalCalls, Long maxTokens, String reviewMode,
                                String suiteId, String requestKey, java.math.BigDecimal maxCost) {
+        return accept(workspaceId, datasetId, evaluatorIds, revisionId, mode, systemPrompt, model,
+                candidateLabel, candidateFingerprint, maxExternalCalls, maxTokens, reviewMode,
+                suiteId, requestKey, maxCost, null, null, null);
+    }
+
+    /**
+     * R1-3：受理时额外绑定 prompt 版本引用、基线标签与提交号。
+     *
+     * @param promptRef name 必填；version 为空时按 label（缺省 production）解析
+     * @param runLabel  CI 基线标签（如 baseline），仅供按标签取最近 run
+     * @param commitSha 触发提交号，进快照做可追溯，不进候选指纹
+     */
+    public AcceptResult accept(String workspaceId, String datasetId, List<String> evaluatorIds,
+                               String revisionId, String mode, String systemPrompt, String model,
+                               String candidateLabel, String candidateFingerprint,
+                               Integer maxExternalCalls, Long maxTokens, String reviewMode,
+                               String suiteId, String requestKey, java.math.BigDecimal maxCost,
+                               io.emonlens.server.engine.prompt.PromptService.PromptRef promptRef,
+                               String runLabel, String commitSha) {
+        return accept(workspaceId, datasetId, evaluatorIds, revisionId, mode, systemPrompt, model,
+                candidateLabel, candidateFingerprint, maxExternalCalls, maxTokens, reviewMode,
+                suiteId, requestKey, maxCost, promptRef, runLabel, commitSha, null);
+    }
+
+    /**
+     * R3-1：REPLAY_SIM 受理时额外冻结仿真配置（persona / maxTurns / endpointUrl）。
+     * 仿真配置进候选指纹，因此换 persona 或换端点就是换候选。
+     */
+    public AcceptResult accept(String workspaceId, String datasetId, List<String> evaluatorIds,
+                               String revisionId, String mode, String systemPrompt, String model,
+                               String candidateLabel, String candidateFingerprint,
+                               Integer maxExternalCalls, Long maxTokens, String reviewMode,
+                               String suiteId, String requestKey, java.math.BigDecimal maxCost,
+                               io.emonlens.server.engine.prompt.PromptService.PromptRef promptRef,
+                               String runLabel, String commitSha,
+                               Map<String, Object> simulation) {
         Integer budget = normalizeMaxExternalCalls(maxExternalCalls);
         Long tokenBudget = normalizeMaxTokens(maxTokens);
         String normalizedReviewMode = normalizeReviewMode(reviewMode);
@@ -148,12 +185,37 @@ public class DatasetRunService {
         if (key.length() > 128) {
             throw new EmonLensException(ErrorCode.BAD_REQUEST, "Idempotency-Key 不能超过 128 字符");
         }
-        String runMode = DatasetRunSnapshotService.MODE_REPLAY.equalsIgnoreCase(mode)
+        String runMode = DatasetRunSnapshotService.MODE_REPLAY_SIM.equalsIgnoreCase(mode)
+                ? DatasetRunSnapshotService.MODE_REPLAY_SIM
+                : DatasetRunSnapshotService.MODE_REPLAY.equalsIgnoreCase(mode)
                 ? DatasetRunSnapshotService.MODE_REPLAY : DatasetRunSnapshotService.MODE_TRACE;
         String revisionKey = revisionId == null ? "" : revisionId.trim();
+        // prompt 引用在受理时解析成不可变版本：之后 production 指针再移动也不影响本 run 的语义，
+        // 但 Gate verification 会把“指针已移动”判成结论过期（见 QualityGateService）。
+        io.emonlens.server.engine.prompt.PromptService.PromptRef resolvedPrompt = null;
+        io.emonlens.server.storage.entity.PromptEntity resolvedPromptEntity = null;
+        if (promptRef != null && promptRef.getName() != null && !promptRef.getName().isBlank()) {
+            String promptName = promptRef.getName().trim();
+            resolvedPromptEntity = promptService.resolve(workspaceId, promptName,
+                    promptRef.getVersion(), promptRef.getLabel());
+            resolvedPrompt = promptService.refOf(resolvedPromptEntity,
+                    promptRef.getLabel() == null || promptRef.getLabel().isBlank()
+                            ? (promptRef.getVersion() == null
+                                ? io.emonlens.server.engine.prompt.PromptService.LABEL_PRODUCTION
+                                : io.emonlens.server.engine.prompt.PromptService.LABEL_LATEST)
+                            : promptRef.getLabel().trim());
+        }
+        String normalizedRunLabel = runLabel == null || runLabel.isBlank() ? null : runLabel.trim();
+        if (normalizedRunLabel != null && normalizedRunLabel.length() > 64) {
+            throw new EmonLensException(ErrorCode.BAD_REQUEST, "runLabel 不能超过 64 字符");
+        }
+        String normalizedCommit = commitSha == null || commitSha.isBlank() ? null : commitSha.trim();
+        if (normalizedCommit != null && normalizedCommit.length() > 64) {
+            throw new EmonLensException(ErrorCode.BAD_REQUEST, "commitSha 不能超过 64 字符");
+        }
         String requestHash = requestHash(datasetId, ids, revisionKey, runMode, systemPrompt, model,
                 candidateLabel, candidateFingerprint, budget, tokenBudget, normalizedReviewMode,
-                suiteKey);
+                suiteKey, resolvedPrompt, normalizedRunLabel, normalizedCommit);
 
         synchronized (acceptLock) {
             DatasetRunEntity existing = datasetRunMapper.selectOne(Wrappers.<DatasetRunEntity>lambdaQuery()
@@ -196,7 +258,7 @@ public class DatasetRunService {
 
             DatasetRunSnapshotService.FrozenRun frozen = snapshotService.freeze(
                     dataset, items, evaluators, revision, runMode, systemPrompt, model, budget,
-                    tokenBudget, suiteSnapshot);
+                    tokenBudget, suiteSnapshot, resolvedPrompt, normalizedCommit, simulation);
             frozen.getConfigSnapshot().put("reviewMode", normalizedReviewMode);
             if (maxCost != null) {
                 frozen.getConfigSnapshot().put("maxCost", maxCost);
@@ -204,6 +266,16 @@ public class DatasetRunService {
             frozen.getConfigSnapshot().put("domainPackId", dataset.getDomainPackId());
             // 受理时固定当次有效凭据/配置（仅内存，不落库）；执行期间不再读取默认模型
             SysSettingService.EvalLlm credentials = llmClient.effectiveConfig();
+
+            // CI 基线标签唯一：新 run 拿走的标签必须从同数据集其它 run 上摘掉，
+            // 否则“按 label 取最近一条”之外还会存在第二条自称基线的 run。
+            if (normalizedRunLabel != null) {
+                datasetRunMapper.update(null, Wrappers.<DatasetRunEntity>lambdaUpdate()
+                        .eq(DatasetRunEntity::getWorkspaceId, workspaceId)
+                        .eq(DatasetRunEntity::getDatasetId, datasetId)
+                        .eq(DatasetRunEntity::getRunLabel, normalizedRunLabel)
+                        .set(DatasetRunEntity::getRunLabel, null));
+            }
 
             DatasetRunEntity run = new DatasetRunEntity();
             run.setWorkspaceId(workspaceId);
@@ -225,6 +297,14 @@ public class DatasetRunService {
             run.setRunMode(runMode);
             run.setModel(DatasetRunSnapshotService.MODE_REPLAY.equals(runMode)
                     ? (String) ((Map<?, ?>) frozen.getConfigSnapshot().get("generation")).get("model") : null);
+            if (resolvedPrompt != null) {
+                run.setPromptName(resolvedPrompt.getName());
+                run.setPromptVersion(resolvedPrompt.getVersion());
+                run.setPromptLabel(resolvedPrompt.getLabel());
+                run.setPromptHash(resolvedPrompt.getHash());
+            }
+            run.setRunLabel(normalizedRunLabel);
+            run.setCommitSha(normalizedCommit);
             run.setStatus(DatasetRunEntity.STATUS_PENDING);
             run.setItemCount(frozen.getItems().size());
             run.setExternalCallsReserved(0);
@@ -278,6 +358,10 @@ public class DatasetRunService {
             } catch (RuntimeException e) {
                 credentialStore.remove(run.getId());
                 throw e;
+            }
+            if (resolvedPromptEntity != null) {
+                promptService.recordResolution(resolvedPromptEntity, resolvedPrompt.getLabel(),
+                        io.emonlens.server.engine.prompt.PromptService.SOURCE_RUN, null);
             }
             return accepted(run, true);
         }
@@ -766,6 +850,38 @@ public class DatasetRunService {
     }
 
     /**
+     * 一次取回多个 run 的 items 并按 runId 分组：散点这类"逐 run 出一点"的视图
+     * 如果每个 run 单独查一次，查询数就随历史 run 数线性增长。
+     */
+    public Map<String, List<DatasetRunItemEntity>> itemsOfRuns(java.util.Collection<String> runIds) {
+        Map<String, List<DatasetRunItemEntity>> grouped = new LinkedHashMap<>();
+        if (runIds == null || runIds.isEmpty()) {
+            return grouped;
+        }
+        for (DatasetRunItemEntity item : datasetRunItemMapper.selectList(
+                Wrappers.<DatasetRunItemEntity>lambdaQuery().in(DatasetRunItemEntity::getRunId, runIds))) {
+            grouped.computeIfAbsent(item.getRunId(), key -> new ArrayList<>()).add(item);
+        }
+        return grouped;
+    }
+
+    public DatasetRunItemEntity itemOf(String runId, String runItemId) {
+        return datasetRunItemMapper.selectOne(Wrappers.<DatasetRunItemEntity>lambdaQuery()
+                .eq(DatasetRunItemEntity::getRunId, runId)
+                .eq(DatasetRunItemEntity::getId, runItemId));
+    }
+
+    /** 回写路径的样本更新：run 已终态，无租约竞争，直接写。 */
+    public void saveItem(DatasetRunItemEntity item) {
+        datasetRunItemMapper.updateById(item);
+    }
+
+    /** 宽限清理等后台路径用：run 可能已被清理，缺失返回 null 而不是抛错。 */
+    public DatasetRunEntity requireRunQuietly(String runId) {
+        return datasetRunMapper.selectById(runId);
+    }
+
+    /**
      * 补全运行汇总与解析后的快照。contentAllowed=false 时移除正文与可能含正文的理由。
      */
     public void enrich(DatasetRunEntity run, List<DatasetRunItemEntity> items, boolean contentAllowed,
@@ -1000,6 +1116,20 @@ public class DatasetRunService {
     public Map<String, Object> costReport(String workspaceId, String datasetId, String runId) {
         DatasetRunEntity run = requireRun(workspaceId, datasetId, runId);
         List<DatasetRunItemEntity> items = itemsOf(runId);
+        return costReportFor(workspaceId, run, items, new LinkedHashMap<>());
+    }
+
+    /**
+     * 成本分账的"已加载"版本：调用方已经拿到 run 与 items（例如散点一次批量取回），
+     * 这里不再重复查库，model price 也走调用方传进来的缓存，避免每次 run 重复查同一模型价格。
+     *
+     * <p><b>注意</b>：内部会调用 {@code enrich}，而 enrich 按传入的 items 重算并用结果覆盖 run 上的
+     * 计数与 usage。所以调用方若还依赖 run 上已落库的结论（散点就是），必须在调用本方法<b>之前</b>
+     * 把需要字段取出来——历史 run 可能没有 item 行，被 enrich 一遍就会把计数清零。</p>
+     */
+    public Map<String, Object> costReportFor(String workspaceId, DatasetRunEntity run,
+            List<DatasetRunItemEntity> items,
+            Map<String, io.emonlens.server.storage.entity.ModelPriceEntity> priceCache) {
         enrich(run, items, false, true);
         Map<String, Object> usage = run.getUsageSummary() == null
                 ? Map.of() : run.getUsageSummary();
@@ -1053,10 +1183,16 @@ public class DatasetRunService {
 
         Map<String, io.emonlens.server.storage.entity.ModelPriceEntity> prices = new LinkedHashMap<>();
         for (String model : byModel.keySet()) {
-            io.emonlens.server.storage.entity.ModelPriceEntity price = modelPriceMapper.selectOne(
-                    Wrappers.<io.emonlens.server.storage.entity.ModelPriceEntity>lambdaQuery()
-                            .eq(io.emonlens.server.storage.entity.ModelPriceEntity::getWorkspaceId, workspaceId)
-                            .eq(io.emonlens.server.storage.entity.ModelPriceEntity::getModel, model));
+            io.emonlens.server.storage.entity.ModelPriceEntity price;
+            if (priceCache.containsKey(model)) {
+                price = priceCache.get(model);
+            } else {
+                price = modelPriceMapper.selectOne(
+                        Wrappers.<io.emonlens.server.storage.entity.ModelPriceEntity>lambdaQuery()
+                                .eq(io.emonlens.server.storage.entity.ModelPriceEntity::getWorkspaceId, workspaceId)
+                                .eq(io.emonlens.server.storage.entity.ModelPriceEntity::getModel, model));
+                priceCache.put(model, price);
+            }
             if (price != null) {
                 prices.put(model, price);
             }
@@ -1115,7 +1251,7 @@ public class DatasetRunService {
 
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("runId", run.getId());
-        result.put("datasetId", datasetId);
+        result.put("datasetId", run.getDatasetId());
         result.put("status", run.getStatus());
         result.put("models", new ArrayList<>(byModel.keySet()));
         result.put("promptTokens", usage.get("promptTokens"));
@@ -1617,6 +1753,29 @@ public class DatasetRunService {
                 run.getId(), status, pass, fail, unknown, error, incomplete);
     }
 
+    /**
+     * 终端 run 上重算 pass/fail 计数：SDK 结果回写改变样本判定后刷新 run 汇总。
+     * 与 finish 的租约条件更新不同，这里只作用于终端 run，允许重复执行。
+     */
+    public void refreshTerminalCounters(String runId) {
+        DatasetRunEntity run = datasetRunMapper.selectById(runId);
+        if (run == null || isActiveStatus(run.getStatus())) {
+            return;
+        }
+        int pass = 0, fail = 0;
+        for (DatasetRunItemEntity item : itemsOf(runId)) {
+            if (EvaluatorEntity.LABEL_PASS.equals(item.getLabel())) {
+                pass++;
+            } else if (EvaluatorEntity.LABEL_FAIL.equals(item.getLabel())) {
+                fail++;
+            }
+        }
+        datasetRunMapper.update(null, Wrappers.<DatasetRunEntity>lambdaUpdate()
+                .eq(DatasetRunEntity::getId, runId)
+                .set(DatasetRunEntity::getPassCount, pass)
+                .set(DatasetRunEntity::getFailCount, fail));
+    }
+
     /** 预算只接受正整数；留空表示不限制，保持旧调用兼容。 */
     private long optionalLong(Object value) {
         if (value instanceof Number) {
@@ -1728,6 +1887,176 @@ public class DatasetRunService {
         return ordered;
     }
 
+    /**
+     * 给 run 打 CI 基线标签（R1-4）：同一数据集内同标签只指向一个 run，其余自动摘除，
+     * 这样“基线是哪一条”永远没有二义性。置空即摘除本 run 的标签。
+     */
+    public Map<String, Object> labelRun(String workspaceId, String datasetId, String runId, String runLabel) {
+        DatasetRunEntity run = requireRun(workspaceId, datasetId, runId);
+        String label = runLabel == null || runLabel.isBlank() ? null : runLabel.trim();
+        if (label != null && label.length() > 64) {
+            throw new EmonLensException(ErrorCode.BAD_REQUEST, "runLabel 不能超过 64 字符");
+        }
+        List<String> cleared = new ArrayList<>();
+        if (label != null) {
+            List<DatasetRunEntity> holders = datasetRunMapper.selectList(
+                    Wrappers.<DatasetRunEntity>lambdaQuery()
+                            .eq(DatasetRunEntity::getDatasetId, datasetId)
+                            .eq(DatasetRunEntity::getRunLabel, label));
+            for (DatasetRunEntity holder : holders) {
+                if (!holder.getId().equals(run.getId())) {
+                    datasetRunMapper.update(null, Wrappers.<DatasetRunEntity>lambdaUpdate()
+                            .eq(DatasetRunEntity::getId, holder.getId())
+                            .set(DatasetRunEntity::getRunLabel, null));
+                    cleared.add(holder.getId());
+                }
+            }
+        }
+        datasetRunMapper.update(null, Wrappers.<DatasetRunEntity>lambdaUpdate()
+                .eq(DatasetRunEntity::getId, run.getId())
+                .set(DatasetRunEntity::getRunLabel, label));
+        run.setRunLabel(label);
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("runId", run.getId());
+        result.put("datasetId", datasetId);
+        result.put("runLabel", label);
+        result.put("clearedRunIds", cleared);
+        return result;
+    }
+
+    /**
+     * repetitions（R2-4）：按同一个已完成 run 的冻结配置再跑一次，用于估计方差。
+     *
+     * <p>复用 {@link #accept} 的受理链路（冻结、指纹、容量、幂等），因此新 run 的
+     * candidateFingerprint 与源 run 一致——靠指纹就能把同一配置的多次重复聚成一组。
+     * 每次只创建一条并受活动 run 容量约束（默认单实例 1 条），需要 N 次就按顺序重复调用。</p>
+     */
+    public DatasetRunEntity repeatFromRun(String workspaceId, String datasetId, String runId,
+                                          String requestKey) {
+        DatasetRunEntity source = requireRun(workspaceId, datasetId, runId);
+        if (!DatasetRunEntity.STATUS_COMPLETED.equals(source.getStatus())) {
+            throw new EmonLensException(ErrorCode.BAD_REQUEST,
+                    "只有 COMPLETED run 可以复跑：未完成或失败的重复会污染方差");
+        }
+        Map<String, Object> config = parseMap(source.getConfigSnapshotJson());
+        if (config == null || config.isEmpty()) {
+            throw new EmonLensException(ErrorCode.BAD_REQUEST, "历史 run 没有冻结配置，无法复跑");
+        }
+        Map<?, ?> revision = asMap(config.get("datasetRevision"));
+        String revisionId = revision == null ? null : stringValue(revision.get("id"), null);
+        List<String> evaluatorIds = new ArrayList<>();
+        if (config.get("evaluators") instanceof List) {
+            for (Object raw : (List<?>) config.get("evaluators")) {
+                if (raw instanceof Map && ((Map<?, ?>) raw).get("id") != null) {
+                    evaluatorIds.add(String.valueOf(((Map<?, ?>) raw).get("id")));
+                }
+            }
+        }
+        Map<?, ?> generation = asMap(config.get("generation"));
+        Map<?, ?> budget = asMap(config.get("budget"));
+        Map<?, ?> promptRefMap = asMap(config.get("promptRef"));
+        Map<String, Object> simulationConfig = simulationOf(config);
+        io.emonlens.server.engine.prompt.PromptService.PromptRef promptRef = null;
+        if (promptRefMap != null && promptRefMap.get("name") != null) {
+            promptRef = new io.emonlens.server.engine.prompt.PromptService.PromptRef(
+                    String.valueOf(promptRefMap.get("name")),
+                    promptRefMap.get("version") instanceof Number
+                            ? ((Number) promptRefMap.get("version")).intValue() : null,
+                    promptRefMap.get("label") == null ? null : String.valueOf(promptRefMap.get("label")),
+                    null);
+        }
+        AcceptResult result = accept(workspaceId, datasetId, evaluatorIds, revisionId,
+                stringValue(config.get("runMode"), "TRACE"),
+                generation == null ? null : stringValue(generation.get("systemPrompt"), null),
+                generation == null ? null : stringValue(generation.get("model"), null),
+                source.getCandidateLabel(), null,
+                budget == null || !(budget.get("maxExternalCalls") instanceof Number) ? null
+                        : ((Number) budget.get("maxExternalCalls")).intValue(),
+                budget == null || !(budget.get("maxTokens") instanceof Number) ? null
+                        : ((Number) budget.get("maxTokens")).longValue(),
+                stringValue(config.get("reviewMode"), null), source.getSuiteId(),
+                requestKey, null, promptRef, null, null, simulationConfig);
+        log.info("dataset run repeated from {}, new run={}", runId, result.getRun().getId());
+        return result.getRun();
+    }
+
+    /** 复跑 REPLAY_SIM 时把冻结的仿真配置原样带回（换 persona 就是换候选，不能静默丢失）。 */
+    private Map<String, Object> simulationOf(Map<String, Object> config) {
+        Map<?, ?> raw = asMap(config.get("simulation"));
+        if (raw == null || raw.isEmpty()) {
+            return null;
+        }
+        Map<String, Object> simulation = new LinkedHashMap<>();
+        for (Map.Entry<?, ?> entry : raw.entrySet()) {
+            simulation.put(String.valueOf(entry.getKey()), entry.getValue());
+        }
+        return simulation;
+    }
+
+    /**
+     * R2-4 收尾：按同一冻结配置请求 N 次复跑。受活动 run 容量约束——某一次被 429 拒绝时
+     * 停止创建并如实返回 created/refused，让调用方决定何时补齐（不静默少建、也不排队占坑）。
+     */
+    public Map<String, Object> repeatFromRunMany(String workspaceId, String datasetId, String runId,
+                                                 String requestKey, int count) {
+        int requested = Math.max(1, Math.min(count, 5));
+        List<Map<String, Object>> created = new ArrayList<>();
+        int refused = 0;
+        String lastRefusalReason = null;
+        for (int i = 1; i <= requested; i++) {
+            try {
+                DatasetRunEntity run = repeatFromRun(workspaceId, datasetId, runId, requestKey + "-" + i);
+                Map<String, Object> row = new LinkedHashMap<>();
+                row.put("runId", run.getId());
+                row.put("status", run.getStatus());
+                created.add(row);
+            } catch (EmonLensException e) {
+                if (e.getErrorCode() == ErrorCode.RATE_LIMITED) {
+                    refused = requested - created.size();
+                    lastRefusalReason = e.getMessage();
+                    break;
+                }
+                throw e;
+            }
+        }
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("sourceRunId", runId);
+        payload.put("requested", requested);
+        payload.put("created", created);
+        payload.put("createdCount", created.size());
+        payload.put("refused", refused);
+        payload.put("capacityLimited", refused > 0);
+        payload.put("refusalReason", lastRefusalReason);
+        return payload;
+    }
+
+    /** 同一数据集内与给定 run 拥有相同候选指纹的 run 数量（repetitions 组大小，含自己）。 */
+    public int repetitionCount(String workspaceId, String datasetId, DatasetRunEntity run) {
+        if (run.getCandidateFingerprint() == null || run.getCandidateFingerprint().isBlank()) {
+            return 1;
+        }
+        Long count = datasetRunMapper.selectCount(Wrappers.<DatasetRunEntity>lambdaQuery()
+                .eq(DatasetRunEntity::getWorkspaceId, workspaceId)
+                .eq(DatasetRunEntity::getDatasetId, datasetId)
+                .eq(DatasetRunEntity::getCandidateFingerprint, run.getCandidateFingerprint())
+                .in(DatasetRunEntity::getStatus, DatasetRunEntity.STATUS_COMPLETED,
+                        DatasetRunEntity.STATUS_PARTIAL_FAILED, DatasetRunEntity.STATUS_FAILED));
+        return count == null || count == 0 ? 1 : count.intValue();
+    }
+
+    /** 按标签取该数据集最近一条 run（CI 基线解析）；没有返回 null。 */    public DatasetRunEntity latestByLabel(String workspaceId, String datasetId, String runLabel) {
+        if (runLabel == null || runLabel.isBlank()) {
+            return null;
+        }
+        return datasetRunMapper.selectList(Wrappers.<DatasetRunEntity>lambdaQuery()
+                        .eq(DatasetRunEntity::getWorkspaceId, workspaceId)
+                        .eq(DatasetRunEntity::getDatasetId, datasetId)
+                        .eq(DatasetRunEntity::getRunLabel, runLabel.trim())
+                        .orderByDesc(DatasetRunEntity::getStartedAt)
+                        .last("LIMIT 1"))
+                .stream().findFirst().orElse(null);
+    }
+
     private DatasetEntity requireDataset(String workspaceId, String datasetId) {
         DatasetEntity dataset = datasetMapper.selectById(datasetId);
         if (dataset == null || !workspaceId.equals(dataset.getWorkspaceId())) {
@@ -1740,7 +2069,9 @@ public class DatasetRunService {
                                String mode, String systemPrompt, String model,
                                String candidateLabel, String candidateFingerprint,
                                Integer maxExternalCalls, Long maxTokens, String reviewMode,
-                               String suiteId) {
+                               String suiteId,
+                               io.emonlens.server.engine.prompt.PromptService.PromptRef promptRef,
+                               String runLabel, String commitSha) {
         Map<String, Object> canonical = new TreeMap<>();
         canonical.put("datasetId", datasetId);
         canonical.put("evaluatorIds", evaluatorIds);
@@ -1762,6 +2093,17 @@ public class DatasetRunService {
         }
         if (suiteId != null && !suiteId.isEmpty()) {
             canonical.put("suiteId", suiteId);
+        }
+        // 只有显式声明才进 hash：保持历史（无 prompt / 无标签 / 无提交号）幂等键继续命中。
+        if (promptRef != null && promptRef.getName() != null) {
+            canonical.put("promptName", promptRef.getName());
+            canonical.put("promptVersion", promptRef.getVersion());
+        }
+        if (runLabel != null && !runLabel.isEmpty()) {
+            canonical.put("runLabel", runLabel);
+        }
+        if (commitSha != null && !commitSha.isEmpty()) {
+            canonical.put("commitSha", commitSha);
         }
         return Sha256Utils.hash(toJson(canonical));
     }

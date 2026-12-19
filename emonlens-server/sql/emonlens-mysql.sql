@@ -153,6 +153,8 @@ CREATE TABLE IF NOT EXISTS et_evaluator (
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
 
 CREATE TABLE IF NOT EXISTS et_eval_result (
+    -- 多 judge 原始调用留痕（JSON 数组）：判定原因可复盘，缺列会让评估结果读取直接报 Unknown column
+    judge_records_json TEXT,
     id                VARCHAR(36)  PRIMARY KEY,
     evaluator_id      VARCHAR(36)  NOT NULL,
     evaluator_key     VARCHAR(128) NOT NULL,
@@ -166,6 +168,7 @@ CREATE TABLE IF NOT EXISTS et_eval_result (
     label             VARCHAR(32)  NOT NULL,
     confidence        DECIMAL(4,3),
     reason            VARCHAR(1024),
+    reason_code       VARCHAR(64),
     evidence          TEXT,
     criterion_results_json MEDIUMTEXT,
     judge_model       VARCHAR(128),
@@ -317,6 +320,8 @@ CREATE INDEX idx_audit_ws_time ON et_audit_log (workspace_id, created_at);
 -- 时间窗列表 / 保留期扫描索引
 CREATE INDEX idx_trace_ws_start ON et_trace_summary (workspace_id, start_time);
 CREATE INDEX idx_span_ws_start ON et_span_event (workspace_id, start_time);
+-- 用量聚合（SUM(tokens) GROUP BY trace_id）走覆盖索引，避免回表
+CREATE INDEX idx_span_token_cover ON et_span_event (workspace_id, trace_id, input_tokens, output_tokens, cached_input_tokens);
 CREATE INDEX idx_content_created ON et_content (created_at);
 CREATE INDEX idx_score_computed ON et_score (computed_at);
 CREATE INDEX idx_push_created ON et_push_record (created_at);
@@ -589,6 +594,8 @@ CREATE TABLE IF NOT EXISTS et_dataset (
     CONSTRAINT uk_dataset UNIQUE (workspace_id, dataset_key)
 );
 CREATE TABLE IF NOT EXISTS et_dataset_item (
+    -- 多模态附件（URL 或 base64，JSON 数组）
+    attachments_json TEXT,
     id             VARCHAR(36) PRIMARY KEY,
     dataset_id     VARCHAR(36) NOT NULL,
     trace_id       VARCHAR(64),
@@ -725,6 +732,9 @@ CREATE TABLE IF NOT EXISTS et_eval_task (
     evaluator_id          VARCHAR(36) NOT NULL,
     evaluator_key         VARCHAR(128) NOT NULL,
     evaluator_version     INT NOT NULL,
+    -- 评估器类型快照：服务端执行阶段据此跳过 SDK 任务，终态收口与 Gate 检查也按类型区分
+    -- 「未执行」与「等待外部结果」。缺列会让 SDK 回写路径直接报 Unknown column。
+    evaluator_type        VARCHAR(32) NULL,
     evaluator_order       INT NOT NULL DEFAULT 0,
     evaluator_fingerprint CHAR(64),
     judge_template_key     VARCHAR(100),
@@ -1065,6 +1075,8 @@ CREATE TABLE IF NOT EXISTS et_dataset_revision (
     KEY idx_dataset_revision (workspace_id, dataset_id, revision)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
 CREATE TABLE IF NOT EXISTS et_dataset_revision_item (
+    -- 多模态附件随 revision 一起冻结
+    attachments_json TEXT,
     id              VARCHAR(36) PRIMARY KEY,
     workspace_id    VARCHAR(64) NOT NULL,
     revision_id     VARCHAR(36) NOT NULL,
@@ -1253,4 +1265,223 @@ CREATE TABLE IF NOT EXISTS et_pairwise_human_review (
     created_at    DATETIME NOT NULL,
     UNIQUE KEY uk_pairwise_human_review (evaluation_id, item_id, reviewer),
     KEY idx_pairwise_human_review_eval (evaluation_id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+-- ============ R1-2 Playground 矩阵实验（列 × 样本网格，试跑产物） ============
+CREATE TABLE IF NOT EXISTS et_playground_matrix (
+    id                VARCHAR(36) PRIMARY KEY,
+    workspace_id      VARCHAR(64) NOT NULL,
+    request_key       VARCHAR(128) NOT NULL,
+    request_hash      CHAR(64) NOT NULL,
+    dataset_id        VARCHAR(36) NOT NULL,
+    dataset_revision_id VARCHAR(36),
+    name              VARCHAR(128),
+    status            VARCHAR(16) NOT NULL,
+    columns_json      MEDIUMTEXT NOT NULL,
+    estimate_json     MEDIUMTEXT,
+    evaluator_ids_json MEDIUMTEXT,
+    item_count        INT NOT NULL DEFAULT 0,
+    cell_count        INT NOT NULL DEFAULT 0,
+    completed_cells   INT NOT NULL DEFAULT 0,
+    failed_cells      INT NOT NULL DEFAULT 0,
+    prompt_tokens     BIGINT NOT NULL DEFAULT 0,
+    completion_tokens BIGINT NOT NULL DEFAULT 0,
+    cost              DECIMAL(18,6),
+    currency          VARCHAR(8),
+    unpriced_models   VARCHAR(512),
+    error             VARCHAR(1000),
+    created_by        VARCHAR(64),
+    created_at        DATETIME(3) NOT NULL,
+    started_at        DATETIME(3),
+    finished_at       DATETIME(3),
+    UNIQUE KEY uk_playground_matrix_request (workspace_id, request_key),
+    KEY idx_playground_matrix_created (workspace_id, created_at)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+CREATE TABLE IF NOT EXISTS et_playground_cell (
+    id                VARCHAR(36) PRIMARY KEY,
+    workspace_id      VARCHAR(64) NOT NULL,
+    matrix_id         VARCHAR(36) NOT NULL,
+    column_key        VARCHAR(64) NOT NULL,
+    item_id           VARCHAR(36) NOT NULL,
+    item_order        INT NOT NULL DEFAULT 0,
+    status            VARCHAR(16) NOT NULL,
+    output            MEDIUMTEXT,
+    output_hash       CHAR(64),
+    rendered_prompt   MEDIUMTEXT,
+    input_text        MEDIUMTEXT,
+    expected_text     MEDIUMTEXT,
+    error             VARCHAR(1000),
+    prompt_tokens     INT,
+    completion_tokens INT,
+    latency_ms        INT,
+    cost              DECIMAL(18,6),
+    scores_json       MEDIUMTEXT,
+    aggregate_label   VARCHAR(16),
+    score             DECIMAL(8,4),
+    created_at        DATETIME(3) NOT NULL,
+    finished_at       DATETIME(3),
+    UNIQUE KEY uk_playground_cell (matrix_id, column_key, item_id),
+    KEY idx_playground_cell_matrix (matrix_id, column_key, item_order)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+CREATE TABLE IF NOT EXISTS et_playground_diff (
+    id                  VARCHAR(36) PRIMARY KEY,
+    workspace_id        VARCHAR(64) NOT NULL,
+    matrix_id           VARCHAR(36) NOT NULL,
+    base_column         VARCHAR(64) NOT NULL,
+    target_column       VARCHAR(64) NOT NULL,
+    protocol_version    VARCHAR(32) NOT NULL,
+    judge_models_json   TEXT,
+    position_randomized TINYINT(1),
+    position_seed       BIGINT,
+    item_count          INT NOT NULL DEFAULT 0,
+    same_count          INT NOT NULL DEFAULT 0,
+    changed_count       INT NOT NULL DEFAULT 0,
+    improved_count      INT NOT NULL DEFAULT 0,
+    regressed_count     INT NOT NULL DEFAULT 0,
+    tradeoff_count      INT NOT NULL DEFAULT 0,
+    tie_count           INT NOT NULL DEFAULT 0,
+    unknown_count       INT NOT NULL DEFAULT 0,
+    status              VARCHAR(16) NOT NULL,
+    created_by          VARCHAR(64),
+    created_at          DATETIME(3) NOT NULL,
+    KEY idx_playground_diff_matrix (matrix_id, created_at)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+CREATE TABLE IF NOT EXISTS et_playground_diff_item (
+    id              VARCHAR(36) PRIMARY KEY,
+    workspace_id    VARCHAR(64) NOT NULL,
+    diff_id         VARCHAR(36) NOT NULL,
+    item_id         VARCHAR(36) NOT NULL,
+    determinism   VARCHAR(16) NOT NULL,
+    preference      VARCHAR(16) NOT NULL,
+    reason_code     VARCHAR(64),
+    reason          VARCHAR(512),
+    score_delta_json TEXT,
+    calls_json      MEDIUMTEXT,
+    UNIQUE KEY uk_playground_diff_item (diff_id, item_id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+-- ============ R1-3 Prompt 版本 × 实验打通 / R1-4 CI 基线 ============
+ALTER TABLE et_dataset_run ADD COLUMN prompt_name VARCHAR(128);
+ALTER TABLE et_dataset_run ADD COLUMN prompt_version INT;
+ALTER TABLE et_dataset_run ADD COLUMN prompt_label VARCHAR(32);
+ALTER TABLE et_dataset_run ADD COLUMN prompt_hash CHAR(64);
+ALTER TABLE et_dataset_run ADD COLUMN run_label VARCHAR(64);
+ALTER TABLE et_dataset_run ADD COLUMN commit_sha VARCHAR(64);
+CREATE INDEX idx_dataset_run_label ON et_dataset_run (workspace_id, dataset_id, run_label);
+
+CREATE TABLE IF NOT EXISTS et_prompt_resolution (
+    id            VARCHAR(36) PRIMARY KEY,
+    workspace_id  VARCHAR(64) NOT NULL,
+    name          VARCHAR(128) NOT NULL,
+    label         VARCHAR(32) NOT NULL,
+    version       INT NOT NULL,
+    prompt_hash   CHAR(64),
+    source        VARCHAR(32),
+    requested_by  VARCHAR(64),
+    created_at    DATETIME(3) NOT NULL,
+    KEY idx_prompt_resolution_name (workspace_id, name, created_at)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+-- ============ R2-1 评估规则 v2（scope / filter / 回溯） ============
+CREATE TABLE IF NOT EXISTS et_eval_rule (
+    id                VARCHAR(36) PRIMARY KEY,
+    workspace_id      VARCHAR(64) NOT NULL,
+    rule_key          VARCHAR(100) NOT NULL,
+    name              VARCHAR(200),
+    enabled           TINYINT(1) NOT NULL DEFAULT 1,
+    scope             VARCHAR(16) NOT NULL DEFAULT 'TRACE',
+    filters_json      TEXT,
+    evaluator_ids_json TEXT NOT NULL,
+    sample_rate       DOUBLE NOT NULL DEFAULT 1.0,
+    error_forced      TINYINT(1) NOT NULL DEFAULT 1,
+    max_per_hour      INT NOT NULL DEFAULT 0,
+    session_idle_minutes INT NOT NULL DEFAULT 5,
+    priority          INT NOT NULL DEFAULT 100,
+    created_by        VARCHAR(64),
+    created_at        DATETIME(3) NOT NULL,
+    updated_at        DATETIME(3) NOT NULL,
+    UNIQUE KEY uk_eval_rule (workspace_id, rule_key),
+    KEY idx_eval_rule_scope (workspace_id, enabled, scope)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+CREATE TABLE IF NOT EXISTS et_eval_rule_hit (
+    id            VARCHAR(36) PRIMARY KEY,
+    workspace_id  VARCHAR(64) NOT NULL,
+    rule_key      VARCHAR(100) NOT NULL,
+    scope         VARCHAR(16) NOT NULL,
+    subject_id    VARCHAR(64) NOT NULL,
+    decision      VARCHAR(24) NOT NULL,
+    eval_count    INT NOT NULL DEFAULT 0,
+    detail        VARCHAR(500),
+    created_at    DATETIME(3) NOT NULL,
+    UNIQUE KEY uk_eval_rule_hit (rule_key, subject_id),
+    KEY idx_eval_rule_hit_budget (rule_key, created_at)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+CREATE TABLE IF NOT EXISTS et_eval_rewind_job (
+    id                VARCHAR(36) PRIMARY KEY,
+    workspace_id      VARCHAR(64) NOT NULL,
+    request_key       VARCHAR(128) NOT NULL,
+    rule_key          VARCHAR(100) NOT NULL,
+    filter_json       TEXT,
+    status            VARCHAR(16) NOT NULL,
+    rate_per_minute   INT NOT NULL DEFAULT 60,
+    total             INT NOT NULL DEFAULT 0,
+    processed         INT NOT NULL DEFAULT 0,
+    evaluated         INT NOT NULL DEFAULT 0,
+    deduped           INT NOT NULL DEFAULT 0,
+    failed            INT NOT NULL DEFAULT 0,
+    cursor_start_time DATETIME(3),
+    cursor_trace_id   VARCHAR(64),
+    error             VARCHAR(1000),
+    created_by        VARCHAR(64),
+    created_at        DATETIME(3) NOT NULL,
+    started_at        DATETIME(3),
+    finished_at       DATETIME(3),
+    UNIQUE KEY uk_eval_rewind_request (workspace_id, request_key),
+    KEY idx_eval_rewind_status (workspace_id, status, created_at)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+ALTER TABLE et_eval_result ADD COLUMN scope VARCHAR(16);
+ALTER TABLE et_eval_result ADD COLUMN session_id VARCHAR(64);
+ALTER TABLE et_eval_result ADD COLUMN rule_key VARCHAR(100);
+CREATE INDEX idx_eval_result_scope ON et_eval_result (workspace_id, scope, evaluator_key, created_at);
+
+-- ============ R2-2 端用户反馈采集 ============
+CREATE TABLE IF NOT EXISTS et_feedback_token (
+    id            VARCHAR(36) PRIMARY KEY,
+    workspace_id  VARCHAR(64) NOT NULL,
+    trace_id      VARCHAR(64) NOT NULL,
+    token_hash    CHAR(64) NOT NULL,
+    max_uses      INT NOT NULL DEFAULT 5,
+    used_count    INT NOT NULL DEFAULT 0,
+    expires_at    DATETIME(3),
+    revoked_at    DATETIME(3),
+    last_used_at  DATETIME(3),
+    created_by    VARCHAR(64),
+    created_at    DATETIME(3) NOT NULL,
+    UNIQUE KEY uk_feedback_token (token_hash),
+    KEY idx_feedback_token_trace (workspace_id, trace_id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+CREATE TABLE IF NOT EXISTS et_end_user_feedback (
+    id            VARCHAR(36) PRIMARY KEY,
+    workspace_id  VARCHAR(64) NOT NULL,
+    trace_id      VARCHAR(64) NOT NULL,
+    token_id      VARCHAR(36),
+    kind          VARCHAR(16) NOT NULL,
+    value_num     DECIMAL(8,4),
+    value_text    VARCHAR(200),
+    correction    TEXT,
+    comment       VARCHAR(1000),
+    user_ref      VARCHAR(128),
+    source        VARCHAR(16) NOT NULL DEFAULT 'END_USER',
+    label         VARCHAR(16),
+    score         DECIMAL(5,2),
+    created_at    DATETIME(3) NOT NULL,
+    KEY idx_end_user_feedback_trace (workspace_id, trace_id, created_at),
+    KEY idx_end_user_feedback_agent (workspace_id, created_at, kind)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;

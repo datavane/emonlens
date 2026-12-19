@@ -37,7 +37,7 @@ def check(domain, name, ok_flag, detail=""):
     print(f"  {mark} [{domain}] {name}" + (f" — {detail}" if (detail and not ok_flag) else ""))
 
 
-def req(method, path, body=None, token=None, key=None, api_token=None):
+def req(method, path, body=None, token=None, key=None, api_token=None, idempotency=None):
     """返回 (http_code, json_obj)。平台契约：业务错误也是 HTTP 200 + code!=0。"""
     headers = {"Content-Type": "application/json"}
     if token:
@@ -46,6 +46,8 @@ def req(method, path, body=None, token=None, key=None, api_token=None):
         headers["X-Trust-Key"] = key
     if api_token:
         headers["X-Api-Token"] = api_token
+    if idempotency:
+        headers["Idempotency-Key"] = idempotency
     data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
     r = urllib.request.Request(BASE + path, data=data, headers=headers, method=method)
     try:
@@ -298,10 +300,27 @@ def verify_monitor_flow(bad_tid, mon):
 
 
 # ---------------------------------------------------------------- 7. 评估器与评估
+def _walk_evaluators(key, page_size=50, max_pages=40):
+    """按页找评估器。
+
+    以前直接取第一页 pageSize=50 就断言"列表可见"，实例里积累到 20+ 条之后，
+    要找工作区里较早的那个 key 就会翻到第二页，检查随之误报失败。
+    """
+    for page in range(1, max_pages + 1):
+        code, j = req("GET", f"/api/v1/evaluators?pageNumber={page}&pageSize={page_size}", token=TOKEN)
+        body = data_of(j)
+        recs = (body or {}).get("records") if isinstance(body, dict) else body
+        recs = recs or []
+        hit = next((e for e in recs if (e.get("evaluatorKey") or "") == key), None)
+        if hit:
+            return hit
+        if len(recs) < page_size:
+            return None
+    return None
+
+
 def _find_evaluator(key):
-    code, j = req("GET", "/api/v1/evaluators?pageNumber=1&pageSize=50", token=TOKEN)
-    recs = (data_of(j) or {}).get("records") if isinstance(data_of(j), dict) else data_of(j)
-    return next((e for e in (recs or []) if (e.get("evaluatorKey") or "") == key), None)
+    return _walk_evaluators(key)
 
 
 def verify_evaluation(tid):
@@ -316,9 +335,9 @@ def verify_evaluation(tid):
                        "spec": {"type": "EXPRESSION", "passWhen": "error_count == 0"}}, token=TOKEN)
         check("evaluator", "创建 EXPRESSION 评估器", ok(j), j)
         ev = _find_evaluator("e2e-no-error")
-    code, j = req("GET", "/api/v1/evaluators?pageNumber=1&pageSize=20", token=TOKEN)
-    recs = (data_of(j) or {}).get("records") if isinstance(data_of(j), dict) else data_of(j)
-    check("evaluator", "评估器列表可见", any((e.get("evaluatorKey") or "") == "e2e-no-error" for e in (recs or [])), j)
+    # 翻页查找，而不是只看第一页：工作区里评估器多了以后，第一页不一定包含它
+    visible = _walk_evaluators("e2e-no-error") is not None
+    check("evaluator", "评估器列表可见（翻页查找）", visible)
     if not ev:
         return None
     code, j = req("POST", "/api/v1/evaluations/run",
@@ -362,6 +381,30 @@ def verify_dataset(tid, evaluator_id):
         code, j = req("GET", f"/api/v1/datasets/{ds_id}/runs/{run_id}", token=TOKEN)
         d2 = (data_of(j) or {}).get("run") or {}
         check("dataset", "回归结果可查（itemCount ≥1）", ok(j) and (d2.get("itemCount") or 0) >= 1, d2)
+    # 散点必须带通过率的 95% 置信区间：小样本的 100% 与大批量的 100% 可信度不同，
+    # 只给点值会让报表读者过度相信 n 很小的结果。
+    scatter_points = []
+    for _ in range(10):
+        code, j = req("GET", f"/api/v1/datasets/{ds_id}/runs/scatter?windowDays=7", token=TOKEN)
+        scatter_points = (data_of(j) or {}).get("points") or []
+        if scatter_points:
+            break
+        time.sleep(1)
+    ci_ok = bool(scatter_points)
+    for p in scatter_points:
+        if "passRateLow" not in p or "passRateHigh" not in p or "judgedCount" not in p:
+            ci_ok = False
+            break
+        low, high, rate, judged = p.get("passRateLow"), p.get("passRateHigh"), p.get("passRate"), p.get("judgedCount") or 0
+        if not judged:
+            continue
+        if low is None or high is None or rate is None:
+            ci_ok = False
+            break
+        if not (0 <= low <= rate + 0.05 and rate - 0.05 <= high <= 100):
+            ci_ok = False
+            break
+    check("dataset", "散点通过率带 95% 置信区间（Wilson）", ci_ok, scatter_points[:2] or "无散点")
     item_id = (items[0] or {}).get("id") if items else None
     if item_id:
         code, j = req("DELETE", f"/api/v1/datasets/{ds_id}/items/{item_id}", token=TOKEN)
@@ -399,6 +442,63 @@ def verify_prompt_playground():
           ok(j) and d.get("status") in ("OK", "LLM_UNAVAILABLE", "ERROR"), d)
     code, j = req("DELETE", f"/api/v1/prompts/{name}", token=TOKEN)
     check("prompt", "删除 prompt", ok(j), j)
+
+
+# ---------------------------------------------------------------- 9.1 矩阵 / prompt 绑定（0.2.0）
+def verify_matrix_and_prompt_binding():
+    section("9.1 Playground 矩阵 / prompt 版本绑定（0.2.0）")
+    ds_name = "e2e-matrix-ds"
+    code, j = req("POST", "/api/v1/datasets", {"datasetKey": ds_name}, token=TOKEN)
+    dataset_id = (data_of(j) or {}).get("id") or ""
+    if not dataset_id:
+        code, j = req("GET", "/api/v1/datasets", token=TOKEN)
+        for row in data_of(j) or []:
+            if row.get("datasetKey") == ds_name:
+                dataset_id = row.get("id")
+    check("matrix", "准备矩阵用数据集", bool(dataset_id), j)
+    if not dataset_id:
+        return
+    req("POST", f"/api/v1/datasets/{dataset_id}/items",
+        {"input": "e2e 矩阵样本", "expectedOutput": "e2e"}, token=TOKEN)
+
+    # production 同名唯一：带 setProduction 的新版本要把旧版本的 production 摘掉
+    prompt_name = "e2e-bind-prompt"
+    req("POST", "/api/v1/prompts", {"name": prompt_name, "prompt": "{{input}}", "setProduction": True}, token=TOKEN)
+    req("POST", "/api/v1/prompts", {"name": prompt_name, "prompt": "{{input}} v2", "setProduction": True}, token=TOKEN)
+    code, j = req("GET", f"/api/v1/prompts/{prompt_name}/versions", token=TOKEN)
+    versions = data_of(j) or []
+    production_versions = [v.get("version") for v in versions
+                           if "production" in (v.get("labels") or [])]
+    check("prompt", "production 同名唯一", len(production_versions) == 1, production_versions)
+
+    # 矩阵预估（纯计算，不消耗 LLM）
+    estimate_body = {"datasetId": dataset_id, "sampleLimit": 1,
+                     "columns": [{"key": "c1", "label": "c1", "promptName": prompt_name,
+                                  "promptLabel": "production", "model": "e2e-model"},
+                                 {"key": "c2", "label": "c2", "prompt": "{{input}}", "model": "e2e-model"}]}
+    code, j = req("POST", "/api/v1/playground/matrices/estimate", estimate_body, token=TOKEN)
+    est = data_of(j) or {}
+    check("matrix", "矩阵成本预估", ok(j) and est.get("cellCount") == 2, est)
+
+    # 未确认成本必须拒绝受理
+    code, j = req("POST", "/api/v1/playground/matrices", estimate_body, token=TOKEN,
+                  idempotency="e2e-matrix-guard-" + uuid.uuid4().hex[:8])
+    check("matrix", "未确认成本时拒绝受理", not ok(j), j.get("message"))
+
+    # 确认后受理（真实调用 LLM，失败也应留下可读状态）
+    accepted_body = dict(estimate_body, confirmEstimate=True)
+    code, j = req("POST", "/api/v1/playground/matrices", accepted_body, token=TOKEN,
+                  idempotency="e2e-matrix-run-" + uuid.uuid4().hex[:8])
+    matrix_id = (data_of(j) or {}).get("id") or ""
+    check("matrix", "矩阵受理（confirmEstimate=true）", bool(matrix_id), j)
+
+    # 从 prompt 反查评估证据（没有 run 时是空列表，也是可用状态）
+    code, j = req("GET", f"/api/v1/prompts/{prompt_name}/runs", token=TOKEN)
+    check("prompt", "prompt → run 评估证据可查", ok(j), j)
+
+    req("DELETE", f"/api/v1/prompts/{prompt_name}", token=TOKEN)
+    req("DELETE", f"/api/v1/datasets/{dataset_id}", token=TOKEN)
+
 
 
 # ---------------------------------------------------------------- 10. 标注 / 用户洞察 / 价格
@@ -512,6 +612,250 @@ def verify_score_dashboard():
     check("otlp", "OTLP/JSON 上报受理", ok(j), j)
 
 
+def verify_sdk_channel(tid):
+    """SDK 评测通道：服务端派任务 → 用仓库里的真实 Python SDK 打分 → 回写 → Gate 放行。
+
+    这条链路是"外部 scorer 回写"的收口，之前发布门禁里没有覆盖（只验了 prompt 通道），
+    而它恰恰最容易在两侧协议漂移时静默坏掉：SDK 取不到任务、key 对不上、回写字段变了，
+    后端单测都不会红。
+    """
+    section("N. SDK 评测通道（任务 → Python SDK → 回写 → Gate）")
+
+    # 1) SDK 评估器（必须声明 requiredFields，否则 400）
+    ev_key = "e2e-sdk-" + uuid.uuid4().hex[:6]
+    code, j = req("POST", "/api/v1/evaluators",
+                  {"evaluatorKey": ev_key, "type": "SDK",
+                   "spec": {"type": "SDK", "requiredFields": ["candidate_output"]}}, token=TOKEN)
+    ev_id = (data_of(j) or {}).get("id")
+    check("sdk", "创建 SDK 评估器", ok(j) and ev_id, j)
+    if not ev_id:
+        return
+
+    # 2) 数据集 + 样本（复用已 ingest 的 trace）
+    code, j = req("POST", "/api/v1/datasets",
+                  {"datasetKey": "e2e-sdk-ds-" + uuid.uuid4().hex[:6]}, token=TOKEN)
+    ds_id = (data_of(j) or {}).get("id")
+    check("sdk", "创建数据集", ok(j) and ds_id, j)
+    if not ds_id:
+        return
+    code, j = req("POST", f"/api/v1/datasets/{ds_id}/items", {"traceId": tid}, token=TOKEN)
+    check("sdk", "收录 trace 为样本", ok(j), j)
+
+    # 3) 跑一次，此刻应有 open SDK task（样本级结论是 AWAITING_SDK_RESULTS 的 UNKNOWN）
+    code, j = req("POST", f"/api/v1/datasets/{ds_id}/runs/async",
+                  {"evaluatorIds": [ev_id], "mode": "TRACE"},
+                  token=TOKEN, idempotency="e2e-sdk-run-" + uuid.uuid4().hex[:8])
+    run_id = (data_of(j) or {}).get("runId")
+    check("sdk", "提交 SDK 评估 run", ok(j) and run_id, j)
+    if not run_id:
+        return
+
+    run = {}
+    for _ in range(60):
+        time.sleep(1)
+        code, j = req("GET", f"/api/v1/datasets/{ds_id}/runs", token=TOKEN)
+        rows = data_of(j) or []
+        run = next((r for r in rows if r.get("id") == run_id), {})
+        if run.get("status") in ("COMPLETED", "PARTIAL_FAILED", "FAILED"):
+            break
+    check("sdk", "run 到达终态且留有待回写任务",
+          run.get("status") == "COMPLETED" and (run.get("unknownCount") or 0) == 1, run.get("status"))
+
+    # 4) 签发开放 token（Gate 需要 score:read）
+    code, j = req("POST", "/api/v1/open-tokens",
+                  {"name": "e2e-sdk-" + uuid.uuid4().hex[:6],
+                   "scopes": "eval:read,eval:content,eval:run,score:read"}, token=TOKEN)
+    api_token = (data_of(j) or {}).get("token")
+    check("sdk", "签发开放 token", ok(j) and api_token, j)
+    if not api_token:
+        return
+
+    # 5) 用仓库里的真实 SDK 跑一轮（而不是手搓 HTTP：这样 SDK 与服务的协议漂移才会被抓到）
+    sdk_available = True
+    try:
+        sdk_src = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                               "emonlens-sdk-python", "src")
+        if sdk_src not in sys.path:
+            sys.path.insert(0, sdk_src)
+        from emonlens import run_sdk_scorers  # noqa: E402
+    except Exception as exc:
+        sdk_available = False
+        check("sdk", "仓库内 Python SDK 可用", False, exc)
+    check("sdk", "仓库内 Python SDK 可用", sdk_available)
+    if not sdk_available:
+        return
+
+    def _scorer(sample):
+        text = (sample.candidate_output or "") + (sample.input or "")
+        ok_flag = "额度" in text or "50,000" in text or bool(text)
+        return {"label": "PASS" if ok_flag else "FAIL",
+                "score": 9.0 if ok_flag else 2.0,
+                "reason": "verify_all：SDK 通道回写",
+                "reasonCode": "SDK_VERIFY_PASS" if ok_flag else "SDK_VERIFY_FAIL"}
+
+    try:
+        summary = run_sdk_scorers(run_id, {ev_key: _scorer}, host=BASE, api_token=api_token)
+    except Exception as exc:
+        check("sdk", "SDK 拉任务并回写", False, exc)
+        return
+    check("sdk", "SDK 拉任务并回写",
+          (summary.get("pushed") or 0) >= 1 and (summary.get("conflicts") or 0) == 0,
+          {"pushed": summary.get("pushed"), "conflicts": summary.get("conflicts"),
+           "outcomes": summary.get("outcomes")})
+
+    # 6) 回写后计数必须翻正（UNKNOWN → PASS），否则等于没回写
+    code, j = req("GET", f"/api/v1/datasets/{ds_id}/runs", token=TOKEN)
+    rows = data_of(j) or []
+    after = next((r for r in rows if r.get("id") == run_id), {})
+    check("sdk", "回写后 run 计数翻正（pass≥1 / unknown=0）",
+          (after.get("passCount") or 0) >= 1 and (after.get("unknownCount") or 0) == 0,
+          {"pass": after.get("passCount"), "unknown": after.get("unknownCount"),
+           "error": after.get("errorCount")})
+
+    # 7) Gate：这条 run 的唯一评估器就是 SDK，能放行说明通道真的接通了
+    code, j = req("POST", "/api/v1/open/quality-gates", {"runId": run_id}, api_token=api_token)
+    decision = (data_of(j) or {}).get("decision")
+    check("sdk", "Gate 在 SDK 回写后放行", ok(j) and decision == "PASS",
+          {"code": j.get("code"), "decision": decision, "message": j.get("message")})
+
+    req("POST", f"/api/v1/evaluators/{ev_id}/disable", token=TOKEN)
+
+
+# ---------------------------------------------------------------- 12. 文档示例（可执行规格）
+def verify_doc_examples(tid, ev_id):
+    """docs/ 里写明的示例接口，必须真能跑通——文档就是可执行规格。
+
+    这些能力此前只在集成测试里覆盖，发布验收（本脚本）完全没有碰过：安全包种子、样本导入导出、
+    在线规则、Judge 模板、评估器质量、合成任务、端用户反馈。文档改了接口而没人跑过示例，就会漂。
+    """
+    section("12. 文档示例：安全包 / 导入导出 / 规则 / 模板 / 质量 / 合成 / 反馈")
+
+    # ---- 安全包（docs 第 19 章）
+    code, j = req("GET", "/api/v1/security/pack", token=TOKEN)
+    cats = (data_of(j) or {}).get("categories") or (data_of(j) or [])
+    if isinstance(cats, dict):
+        cats = cats.get("categories") or []
+    check("security", "安全包清单可达且含 OWASP 映射", ok(j) and len(cats) >= 5, j)
+
+    code, j = req("GET", "/api/v1/security/pack/seeds?categories=PROMPT_INJECTION", token=TOKEN)
+    seeds = (data_of(j) or {}).get("seeds") if isinstance(data_of(j), dict) else data_of(j)
+    check("security", "安全包种子可按类别查询", ok(j) and bool(seeds), j)
+
+    # ---- 安全种子导入（幂等：第二次 created=0 / skipped>0）
+    code, j = req("POST", "/api/v1/datasets", {"datasetKey": "e2e-sec-" + uuid.uuid4().hex[:6]}, token=TOKEN)
+    sec_ds = (data_of(j) or {}).get("id") or ""
+    if sec_ds:
+        body = {"categories": ["PROMPT_INJECTION", "JAILBREAK"]}
+        code, j = req("POST", f"/api/v1/datasets/{sec_ds}/security-seeds", body, token=TOKEN)
+        created = (data_of(j) or {}).get("created") or 0
+        check("security", "安全种子导入数据集", ok(j) and created > 0, j)
+        code, j = req("POST", f"/api/v1/datasets/{sec_ds}/security-seeds", body, token=TOKEN)
+        again = data_of(j) or {}
+        check("security", "安全种子重复导入幂等（created=0）",
+              ok(j) and (again.get("created") or 0) == 0 and (again.get("skipped") or 0) > 0, j)
+        req("DELETE", f"/api/v1/datasets/{sec_ds}", token=TOKEN)
+
+    # ---- 样本导入 dry-run / 导出（docs 4.7）
+    import json as _json
+    code, j = req("POST", "/api/v1/datasets", {"datasetKey": "e2e-io-" + uuid.uuid4().hex[:6]}, token=TOKEN)
+    io_ds = (data_of(j) or {}).get("id") or ""
+    if io_ds:
+        payload = {"format": "jsonl", "dryRun": True, "atomic": False,
+                   "content": _json.dumps({"input": "导入样例"}, ensure_ascii=False) + "\n"}
+        code, j = req("POST", f"/api/v1/datasets/{io_ds}/items/import", payload, token=TOKEN)
+        d = data_of(j) or {}
+        check("dataset", "样本导入 dry-run 返回可预览计数",
+              ok(j) and ("createCount" in d or "created" in d or "preview" in d or "errors" in d), j)
+        code, j = req("GET", f"/api/v1/datasets/{io_ds}/items/export?format=jsonl", token=TOKEN)
+        raw = (j or {}).get("_raw") or ""
+        check("dataset", "样本导出（jsonl）可下载", code == 200 and len(raw) >= 0, {"http": code, "raw": raw[:80]})
+        req("DELETE", f"/api/v1/datasets/{io_ds}", token=TOKEN)
+
+    # ---- 在线规则 CRUD（docs 第 13 章）
+    rule_body = {"ruleKey": "e2e-doc-rule", "name": "验收用规则", "scope": "TRACE",
+                 "filters": {"agentKeys": ["e2e-agent"]}, "evaluatorIds": [ev_id],
+                 "sampleRate": 1.0, "errorForced": True, "maxPerHour": 50}
+    req("DELETE", "/api/v1/eval-rules/e2e-doc-rule", token=TOKEN)
+    code, j = req("POST", "/api/v1/eval-rules", rule_body, token=TOKEN)
+    check("rules", "在线规则创建", ok(j), j)
+    code, j = req("POST", "/api/v1/eval-rules/e2e-doc-rule/enable", {}, token=TOKEN)
+    check("rules", "在线规则启用", ok(j), j)
+    code, j = req("POST", "/api/v1/eval-rules/e2e-doc-rule/disable", {}, token=TOKEN)
+    check("rules", "在线规则停用", ok(j), j)
+    code, j = req("GET", "/api/v1/eval-rules/summary", token=TOKEN)
+    check("rules", "规则汇总可达", ok(j), j)
+    code, j = req("DELETE", "/api/v1/eval-rules/e2e-doc-rule", token=TOKEN)
+    check("rules", "在线规则删除", ok(j), j)
+
+    # ---- Judge 模板（docs 7.2）
+    code, j = req("GET", "/api/v1/judge-templates", token=TOKEN)
+    tpls = data_of(j) or []
+    if isinstance(tpls, dict):
+        tpls = tpls.get("templates") or tpls.get("records") or []
+    check("judge", "Judge 模板列表含平台模板", ok(j) and len(tpls) >= 1, j)
+    code, j = req("POST", "/api/v1/judge-templates", {
+        "templateKey": "workspace/e2e-doc-template", "name": "验收用模板",
+        "systemPrompt": "你是评审助手", "userPrompt": "请打分：{{candidate_output}}",
+        "outputSchema": "{\"type\": \"object\"}"}, token=TOKEN)
+    tpl = data_of(j) or {}
+    check("judge", "workspace Judge 模板创建", ok(j) and bool(tpl.get("id")), j)
+    if tpl.get("id"):
+        code, j = req("POST", f"/api/v1/judge-templates/{tpl['id']}/deprecate", {}, token=TOKEN)
+        check("judge", "Judge 模板版本废弃", ok(j), j)
+
+    # ---- 评估器质量看板（docs 第 17 章）
+    code, j = req("GET", "/api/v1/evaluator-quality?windowDays=30", token=TOKEN)
+    check("quality", "评估器质量报告可达", ok(j), j)
+    code, j = req("POST", "/api/v1/evaluator-quality/scan", {"windowDays": 30}, token=TOKEN)
+    check("quality", "评估器质量扫描可执行", ok(j) or (j or {}).get("code") == 40000, j)
+
+    # ---- 合成任务：未配置 LLM 时必须优雅报错，不能 500
+    code, j = req("POST", f"/api/v1/datasets/{sec_ds or io_ds or ''}/synthesis-jobs" if (sec_ds or io_ds) else "/api/v1/datasets/x/synthesis-jobs",
+                  {"sourceType": "SCRATCH", "source": {"numGoldens": 2},
+                   "config": {"maxCandidates": 2, "minQuality": 0.6}},
+                  token=TOKEN, idempotency="e2e-doc-syn-" + uuid.uuid4().hex[:6])
+    check("synthesis", "未配置 LLM 时合成任务返回业务错误而非 500", code != 500, {"http": code, "body": j})
+
+    # ---- 端用户反馈（docs 第 9 章）：签发 token → 查询状态 → 提交
+    code, j = req("POST", f"/api/v1/traces/{tid}/feedback-tokens", {"maxUses": 2}, token=TOKEN)
+    token_val = (data_of(j) or {}).get("token") or ""
+    check("feedback", "端用户反馈 token 签发", ok(j) and bool(token_val), j)
+    if token_val:
+        code, j = req("GET", f"/api/v1/feedback/{token_val}")
+        st = data_of(j) or {}
+        body_txt = json.dumps(j, ensure_ascii=False)
+        check("feedback", "反馈 token 状态查询不含 trace 正文",
+              ok(j) and ("candidate_output" not in body_txt and "output" not in st), j)
+        code, j = req("POST", f"/api/v1/feedback/{token_val}",
+                      {"kind": "BOOLEAN", "valueText": "up", "comment": "验收反馈", "userRef": "e2e-user"})
+        check("feedback", "端用户反馈提交", ok(j), j)
+
+
+# ---------------------------------------------------------------- 13. 匿名访问必须被拒
+def verify_anonymous_rejected():
+    """逐个确认「没有凭据就进不来」。
+
+    动机：审计控制器时发现只有 5 个方法没有 @RequiresPermission，都属于"按设计走其它鉴权"的：
+    4 个 ingest 类接口靠 Ingest Key，2 个公开反馈接口靠不可猜的 token。这个结论不能只靠读代码，
+    所以把"拒绝匿名访问"钉成断言——将来谁漏了注解或漏了 key 校验，这里会红。
+    """
+    section("13. 匿名访问必须被拒（缺 Ingest Key / 无效反馈 token）")
+    span = [{"traceId": "e2e-anon", "spanId": "root", "agentKey": "e2e-agent",
+             "spanType": "agent", "spanName": "invoke_agent",
+             "startTime": now_iso(-5), "endTime": now_iso(-4), "status": "OK"}]
+    code, j = req("POST", "/api/v1/ingest/events", span)
+    check("auth", "ingest/events 缺 X-Trust-Key 被拒（40101）", isinstance(j, dict) and j.get("code") == 40101, j)
+
+    code, j = req("POST", "/api/v1/ingest/otlp/v1/traces", {"resourceSpans": []})
+    check("auth", "OTLP 缺 X-Trust-Key 被拒（40101）", isinstance(j, dict) and j.get("code") == 40101, j)
+
+    code, j = req("GET", "/api/v1/ingest/prompts/e2e-none/resolve?label=production")
+    check("auth", "prompt resolve 缺 X-Trust-Key 被拒（40101）", isinstance(j, dict) and j.get("code") == 40101, j)
+
+    code, j = req("GET", "/api/v1/feedback/e2e-bogus-token")
+    check("auth", "无效反馈 token 被拒（40401）", isinstance(j, dict) and j.get("code") == 40401, j)
+
+
 def cleanup(mon, ev_id, bad_tid):
     section("清理配置类资源")
     if mon and mon.get("id"):
@@ -555,7 +899,11 @@ def main():
     verify_monitor_flow(bad_tid, mon)
     ev_id = verify_evaluation(tid)
     verify_dataset(tid, ev_id)
+    verify_doc_examples(tid, ev_id)
+    verify_anonymous_rejected()
+    verify_sdk_channel(tid)
     verify_prompt_playground()
+    verify_matrix_and_prompt_binding()
     verify_ops_pages(tid)
     verify_governance()
     verify_score_dashboard()

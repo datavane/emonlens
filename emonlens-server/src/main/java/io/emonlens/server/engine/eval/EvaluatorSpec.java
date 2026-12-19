@@ -57,11 +57,18 @@ public class EvaluatorSpec {
     /** LLM_JUDGE：claim 聚合策略 */
     private ClaimsPolicy claimsPolicy;
 
-    /** LLM_JUDGE：判定所需样本字段；缺失时返回 UNKNOWN 而不是 FAIL */
+    /** LLM_JUDGE / SDK：判定所需样本字段；LLM_JUDGE 缺失时返回 UNKNOWN 而不是 FAIL，SDK 声明输入契约 */
     private List<String> requiredFields;
+
+    /** SDK： scorer 代码的人类可读引用（如模块路径或函数名），仅留痕，服务端不执行 */
+    private String scorerRef;
 
     /** 覆盖全局 judge model */
     private String judgeModel;
+    /** R3-3：多 judge 模型（2-3 个）；为空时退化为单 judgeModel */
+    private List<String> judgeModels;
+    /** R3-3：聚合策略 MAJORITY（严格多数，否则 UNKNOWN）/ MEAN（均分）/ CONSERVATIVE（全一致，否则 UNKNOWN） */
+    private String judgeAggregation;
 
     /**
      * EXPRESSION / LLM_JUDGE：缺少参考或候选输出时返回 UNKNOWN，而不是 FAIL。

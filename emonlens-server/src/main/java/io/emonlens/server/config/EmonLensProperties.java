@@ -24,6 +24,10 @@ public class EmonLensProperties {
     private Eval eval = new Eval();
     private DatasetRun datasetRun = new DatasetRun();
     private DatasetSynthesis datasetSynthesis = new DatasetSynthesis();
+    private Playground playground = new Playground();
+    private Feedback feedback = new Feedback();
+    private EvaluatorQuality evaluatorQuality = new EvaluatorQuality();
+    private Sim sim = new Sim();
     private Metric metric = new Metric();
     private Push push = new Push();
     private Score score = new Score();
@@ -90,6 +94,10 @@ public class EmonLensProperties {
     public static class Eval {
         /** LLM Provider（OpenAI 兼容或 Anthropic Messages）；base-url 空 = LLM 不可用 */
         private Llm llm = new Llm();
+        /** R3-3：是否把盲审一致的校准结论注入 judge prompt（few-shot 校准提示） */
+        private boolean judgeFewShotEnabled = true;
+        /** R3-3：最多注入几条校准结论 */
+        private int judgeFewShotMax = 3;
 
     @Data
     public static class Llm {
@@ -121,7 +129,10 @@ public class EmonLensProperties {
         /** temperature>0 的 Judge 默认不缓存（结果不确定） */
         private boolean cacheAllowStochastic = false;
         private String cacheCleanupCron = "0 10 3 * * *";
-    }
+        /** SDK 评测器结果回写宽限期（小时）；超过后终端 run 上的未回写任务按 SKIPPED 收敛 */
+        private int sdkResultGraceHours = 24;
+        /** 忽略会话空闲阈值（测试 / 手工补评）：为 true 时 SESSION 规则立即评估 */
+        private boolean ignoreSessionIdle = false;    }
 
     /** 数据集异步运行（试点）：批量上限、单线程轮询与离线快照预算 */
     @Data
@@ -162,9 +173,88 @@ public class EmonLensProperties {
         private int maxRetries = 2;
     }
 
+    /** Playground 矩阵实验（R1-2）：试跑产物，有硬上限防止账单失控。 */
     @Data
-    public static class Metric {
-        /** Metric Monitor 评估线程周期（按窗口对齐扫描） */
+    public static class Playground {
+        private Matrix matrix = new Matrix();
+    }
+
+    @Data
+    public static class Matrix {
+        /** 单矩阵样本上限（与 dataset run 的 maxItems 独立，试跑比正式 run 更宽松） */
+        private int maxSamples = 20;
+        /** 列上限：一列 = 一个 prompt 版本 × 模型 × 参数 */
+        private int maxColumns = 8;
+        /** 可挂的评估器上限（与 dataset run 的 maxEvaluators 同口径） */
+        private int maxEvaluators = 5;
+        /** 单元格并发度：单格失败不影响整批 */
+        private int concurrency = 3;
+        /** 网格总格数上限：concurrency × 并发度的成本护栏 */
+        private int maxCells = 200;
+        /** 整批外部调用上限（生成 + 评估） */
+        private int maxCalls = 1000;
+        private long pollIntervalMs = 1000;
+        private int workerThreads = 1;
+    }
+
+    /** 多轮会话仿真（R3-1，REPLAY_SIM）。 */
+    @Data
+    public static class Sim {
+        /** 单条样本最多模拟多少轮 */
+        private int maxTurns = 6;
+        private int connectTimeoutMs = 5000;
+        /** 被测 Agent 单轮应答超时 */
+        private int agentTimeoutMs = 20000;
+        /** 允许把仿真打到内网/回环地址（自建服务或测试用；默认禁止以防 SSRF） */
+        private boolean allowPrivateTargets = false;
+    }
+
+    /** 评估器质量看板（R2-3）：判定阈值与扫描节奏。 */
+    @Data
+    public static class EvaluatorQuality {
+        /** 默认统计窗口（小时） */
+        private int windowHours = 168;
+        /** 样本「陈旧」的判定天数 */
+        private int staleDays = 90;
+        /** 低于该一致率判 LOW_TRUST（与 Gate 的 80% 同口径） */
+        private double minAgreement = 80.0;
+        /** UNKNOWN + 未执行占比达到该值判 NOISY */
+        private double unknownAlertRate = 0.2;
+        /** 窗口内成本超过该值判 COSTLY */
+        private double costlyPerWindow = 5.0;
+        /** 低于该盲审条数时一致率不作为定论（只给补样本建议） */
+        private int minReviewedForTrust = 10;
+        /** 数据集最新 revision 超过该天数判 ROTTING */
+        private int rotRevisionDays = 30;
+        /** 超过该天数判 WARNING */
+        private int warnRevisionDays = 14;
+        /** 每日扫描：把低可信评估器与腐烂数据集写成 Finding */
+        private String cron = "0 10 3 * * *";
+    }
+
+    /** 端用户反馈（R2-2）：预签 token 的配额、过期、限流，以及负反馈触发 Finding 的阈值。 */
+    @Data
+    public static class Feedback {
+        /** 单个 token 默认可用次数 */
+        private int tokenMaxUses = 5;
+        /** 单个 token 默认有效期（分钟；7 天） */
+        private int tokenExpiresMinutes = 10080;
+        /** 同一 token 每分钟最多提交次数（滑动窗口） */
+        private int rateLimitPerMinute = 20;
+        /** 同一 trace 在窗口内累计多少条负面反馈触发 Finding */
+        private int findingThreshold = 3;
+        private int findingWindowHours = 24;
+        private String findingSeverity = "MEDIUM";
+        /**
+         * R2-2 收尾：CATEGORICAL 反馈的自定义词表（逗号分隔，命中即判 PASS/FAIL）。
+         * 与内置词表合并生效——业务自己的评语（如「太慢了」「方案可行」）不再被迫落到 UNKNOWN。
+         */
+        private String categoricalPositive = "";
+        private String categoricalNegative = "";
+    }
+
+    @Data
+    public static class Metric {        /** Metric Monitor 评估线程周期（按窗口对齐扫描） */
         private long scanIntervalMs = 60000;
         /** 基线比较使用的历史窗口数 */
         private int baselineWindows = 6;

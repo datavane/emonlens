@@ -51,7 +51,7 @@ admin 种子密码 `123456` 不提供对外使用：prod 模式下若仍是该�
 
 ---
 
-## 3. Agent 接入（五选一）
+## 3. Agent 接入（六选一）
 
 | 方式 | 适用 | 最小步骤 |
 |---|---|---|
@@ -59,6 +59,7 @@ admin 种子密码 `123456` 不提供对外使用：prod 模式下若仍是该�
 | **Codex CLI** | Codex 用户 | `pip install emonlens && emonlens-codex-setup --host … --key …` |
 | **Claude Code** | Claude 用户 | `emonlens-claude-setup --host … --key …` |
 | **ZCode** | ZCode 用户 | `emonlens-zcode-setup --host … --key …`（新开会话后生效） |
+| **DeepSeek Harness** | DSH 用户 | `emonlens-dsh-sync --host … --ingest-key … --limit 3`（**回放式**，跑完会话后同步；非实时） |
 | **OTLP** | 已有 OpenTelemetry 埋点 | POST `/api/v1/ingest/otlp/v1/traces`（JSON/HTTP，带 X-Trust-Key） |
 
 **Python SDK 三步接入**（只需环境变量，无需调用 init）：
@@ -93,7 +94,10 @@ with Trace(session_id="chat-1", user_id="u1", input="用户问题") as tr:
 ### 4.2 调用链路 `/traces`（核心页面）
 
 - **检索**：顶部时间范围 + `＋ 筛选`（Agent/状态/模型/耗时/token 成本区间/标签/环境/错误有无），支持关键字搜输入输出摘要。
-- **详情**：点击行 → 右侧面板展示输入/输出全文、**瀑布时间线**（父子树、各 span 耗时、tokens）、异常发现、信任分变化。tokens 口径为「输入 / 输出（缓存命中 N）」——命中 Prompt Cache 的部分单列，便于区分真实计费量。
+- **详情**：点击行 → 右侧面板展示输入/输出全文、**瀑布时间线**（父子树、各 span 耗时、tokens）、异常发现、信任分变化。
+  - Trace 详情是**左右分栏**：左边是瀑布图，右边固定显示选中 span 的 Input / Output / Metadata / Evaluation / Comments。
+    点左侧任意 span，右栏内容立刻切换；两栏各自滚动、互不遮挡，所以可以一边看某个 span 的详情一边对照时间线。
+    从「Observations」列表带 `?spanId=` 点进来时右栏直接定位到该 span。tokens 口径为「输入 / 输出（缓存命中 N）」——命中 Prompt Cache 的部分单列，便于区分真实计费量。
 - **协作动作**（详情面板内）：打标签、评论、人工评分（1-5 分）、收录数据集（弹窗内可直接新建数据集，无需预先创建）。
 - **保存视图**：当前筛选条件可命名保存，下次从「视图 ▾」一键套用，也可删除（有确认）。
 - **导出**：右上「导出 CSV」（按当前筛选导出全部页，不止当前一页）。
@@ -230,7 +234,7 @@ token 可随时吊销，吊销立即失效。
 | 工具 | 命令 | 用途 |
 |---|---|---|
 | 冒烟（13 项） | `bash scripts/smoke.sh [BASE] [USER] [PASS]` | 发布后快速确认核心链路（健康/登录/8 个核心 API/前端产物/数据面拒绝语义） |
-| 全功能验证（80 项） | `python3 scripts/verify_all.py [BASE] [USER] [PASS]` | 逐域黑盒走查全部功能闭环（幂等可重复执行） |
+| 全功能验证 | `python3 scripts/verify_all.py [BASE] [USER] [PASS]` | 逐域黑盒走查全部功能闭环（幂等可重复执行） |
 | 容量监控 | `GET /api/v1/observations/stats`（admin JWT） | 队列水位/累计接收/丢弃/限流计数；`droppedTotal` 增长 = 处理能力不足 |
 | 备份 | `docker compose exec mysql mysqldump …` | 见部署手册 §5 |
 

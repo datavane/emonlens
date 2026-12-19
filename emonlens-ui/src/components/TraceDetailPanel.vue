@@ -79,7 +79,9 @@
 
     <div v-if="detail?.summary" class="panel-body">
       <!-- Span 树（时间条内嵌，支持折叠） -->
-      <div class="sec-block">
+      <!-- 左右分栏：左=瀑布图，右=选中 span 的详情。详情常驻，不遮挡也不挤压瀑布图。 -->
+      <div class="split">
+        <div class="split-left">
         <div class="panel-title-row">
           <span class="panel-title">Observations（{{ visibleRows.length }} / {{ timelineRows.length }}）</span>
           <span class="type-legend">
@@ -104,7 +106,7 @@
         <div class="tree-scroll">
           <div class="tree">
             <div v-for="node in visibleRows" :key="node.spanId" class="t-row"
-              :class="{ selected: selected?.spanId === node.spanId }" @click="selected = node">
+              :class="{ selected: selected?.spanId === node.spanId }" @click="openSpan(node)">
               <div class="t-name" :style="{ paddingLeft: (6 + node.depth * 16) + 'px' }">
                 <span v-if="node.childCount" class="tw-caret" :title="expanded.has(node.spanId) ? '收起' : '展开'"
                   @click.stop="toggleExpand(node.spanId)">{{ expanded.has(node.spanId) ? '▾' : '▸' }}</span>
@@ -128,25 +130,28 @@
             </div>
           </div>
         </div>
-      </div>
+        </div>
 
-      <!-- 详情 Tabs -->
-      <div class="detail-tabs">
-        <n-tabs type="line" size="small" v-model:value="tab">
-          <n-tab name="input">Input</n-tab>
-          <n-tab name="output">Output</n-tab>
-          <n-tab name="metadata">Metadata</n-tab>
-          <n-tab :name="'evaluation'">Evaluation（{{ (detail.findings || []).length + (evalResults.length) }}）</n-tab>
-          <n-tab :name="'comments'">Comments（{{ comments.length }}）</n-tab>
-        </n-tabs>
+        <div class="split-right">
+          <div class="detail-head">
+            <span v-if="selected" class="type-dot" :style="{ background: typeColor(selected.spanType) }"></span>
+            <span class="d-name">
+              {{ selected ? (selected.spanName || selected.toolName || selected.spanType) : 'Span 详情' }}
+            </span>
+            <n-tag v-if="selected" size="tiny" :bordered="false">{{ enumText('spanType', selected.spanType) }}</n-tag>
+            <n-tag v-if="selected && selected.status === 'ERROR'" size="tiny" type="error" :bordered="false">ERROR</n-tag>
+            <span v-if="selected" class="d-dur num">{{ fmtDur(selected.durationMs) }}</span>
+          </div>
+          <n-tabs type="line" size="small" v-model:value="tab">
+            <n-tab name="input">Input</n-tab>
+            <n-tab name="output">Output</n-tab>
+            <n-tab name="metadata">Metadata</n-tab>
+            <n-tab :name="'evaluation'">Evaluation（{{ (detail.findings || []).length + (evalResults.length) }}）</n-tab>
+            <n-tab :name="'comments'">Comments（{{ comments.length }}）</n-tab>
+          </n-tabs>
 
         <div v-if="tab === 'input'" class="tab-body">
           <template v-if="selected">
-            <div class="io-head">
-              <span class="type-dot" :style="{ background: typeColor(selected.spanType) }"></span>
-              <strong>{{ selected.spanName || selected.toolName || selected.spanType }}</strong>
-              <n-tag size="tiny" :bordered="false" :title="selected.spanType">{{ enumText('spanType', selected.spanType) }}</n-tag>
-            </div>
             <CodeBlock v-if="selected.inputText" :content="selected.inputText" label="Input" :start-expanded="true" />
             <EmptyState v-else :text="canViewContent ? '该 Span 无输入内容（受内容采集模式控制）' : '当前角色无内容查看权限（workspace:trust:trace:content）'" />
           </template>
@@ -203,6 +208,7 @@
           </div>
           <EmptyState v-if="!comments.length" text="暂无评论" />
         </div>
+        </div>
       </div>
     </div>
 
@@ -255,6 +261,12 @@ const detail = ref(null)
 const loadError = ref('')
 const selected = ref(null)
 const tab = ref('input')
+// 详情面板常驻右侧（左右分栏），点 span 只切换内容
+function openSpan(node) {
+  // 换到另一个 span 时回到 Input 页，避免停留在上一个 span 的 Metadata 上造成错觉
+  if (!selected.value || selected.value.spanId !== node.spanId) tab.value = 'input'
+  selected.value = node
+}
 const loading = ref(true)
 const evalResults = ref([])
 const tags = ref([])
@@ -322,6 +334,8 @@ async function load() {
     const spans = detail.value?.spans || []
     selected.value = (wantSpanId && spans.find((s) => s.spanId === wantSpanId))
       || spans.find((s) => s.spanType === 'llm') || spans[0] || null
+    if (wantSpanId && spans.some((s) => s.spanId === wantSpanId)) {
+    }
     if (wantSpanId && !spans.find((s) => s.spanId === wantSpanId)) {
       collapsed.value = false   // 找不到时展开全部便于人工定位
     }
@@ -623,9 +637,25 @@ const findingColumns = [
 /* 整页模式：卡片占满视口剩余高度；span 树与 Tab 标签固定，仅 Tab 内容区滚动 */
 .trace-panel.page-mode { overflow: hidden; height: 100%; min-height: 0; }
 .trace-panel.page-mode .panel-body { flex: 1; min-height: 0; overflow: hidden; }
-.trace-panel.page-mode .sec-block { flex: 0 0 auto; }
-.trace-panel.page-mode .detail-tabs { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.trace-panel.page-mode .tab-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding-right: 4px; }
+/* 整页模式下左侧让 span 树撑满可用高度 */
+/* 左右分栏：左侧瀑布图伸缩、右侧详情固定宽度；两块各自滚动，互不遮挡 */
+.trace-panel.page-mode .split-left .tree-scroll { flex: 1; height: auto; min-height: 200px; }
+/* 右侧详情头部（span 名称 / 类型 / 耗时） */
+.split { flex: 1; min-height: 0; display: flex; gap: 14px; align-items: stretch; }
+.split-left { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.split-right {
+  width: min(560px, 44%);
+  min-width: 360px;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-left: 1px solid var(--border);
+  padding-left: 14px;
+}
+.detail-head { display: flex; align-items: center; gap: 8px; min-width: 0; margin-bottom: 4px; }
+.detail-head .d-name { font-size: 14px; font-weight: 600; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.detail-head .d-dur { color: var(--text-muted); font-size: 12px; margin-left: auto; }
+.split-right .tab-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding-right: 4px; }
 .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .head-id { font-size: 13px; font-weight: 600; color: var(--text-primary) !important; }
 /* 图标按钮行比页头工具更密（仅图标），gap 收敛到 4 */
@@ -649,8 +679,8 @@ const findingColumns = [
 .mono { font-family: "JetBrains Mono", ui-monospace, Menlo, monospace; }
 .panel-body { display: flex; flex-direction: column; min-height: 0; }
 .sec-block { margin-top: 12px; }
-.panel-title-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.panel-title { font-size: 11.5px; font-weight: 600; color: var(--text-muted); margin: 12px 0 6px; text-transform: uppercase; letter-spacing: 0.04em; }
+.panel-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; row-gap: 6px; }
+.panel-title { font-size: 11.5px; font-weight: 600; color: var(--text-muted); margin: 12px 0 6px; text-transform: uppercase; letter-spacing: 0.04em; white-space: nowrap; }
 .tl-ruler { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
 .tl-ruler-track { flex: 1; display: flex; justify-content: space-between; font-size: 10px; color: var(--text-muted); border-bottom: 1px dashed var(--border); padding-bottom: 2px; }
 .t-empty { padding: 18px 8px; text-align: center; font-size: 12px; color: var(--text-muted); }
@@ -670,11 +700,10 @@ const findingColumns = [
 .t-title { font-size: 12.5px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; }
 .t-meta { flex: 0 1 auto; font-size: 11px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .t-dur { flex: 0 0 84px; text-align: right; font-size: 11.5px; color: var(--text-secondary); white-space: nowrap; }
-.type-legend { display: inline-flex; gap: 10px; margin-left: 12px; }
-.legend-item { display: inline-flex; align-items: center; gap: 3px; font-size: 10.5px; color: var(--text-muted); }
+.type-legend { display: inline-flex; gap: 10px; margin-left: 12px; flex-wrap: wrap; }
+.legend-item { display: inline-flex; align-items: center; gap: 3px; font-size: 10.5px; color: var(--text-muted); white-space: nowrap; }
 .legend-item .dot { width: 8px; height: 8px; border-radius: 2px; display: inline-block; }
 .tab-body { padding-top: 12px; }
-.io-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 13px; }
 .desc-list { display: grid; grid-template-columns: 110px 1fr; row-gap: 8px; font-size: 12.5px; }
 .desc-list .k { color: var(--text-muted); }
 .comment-input { display: flex; gap: 8px; align-items: flex-start; margin-bottom: 12px; }

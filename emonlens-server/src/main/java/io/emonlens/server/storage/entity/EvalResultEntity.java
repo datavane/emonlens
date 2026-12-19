@@ -55,10 +55,19 @@ public class EvalResultEntity {
     private Integer promptTokens;
     private Integer completionTokens;
 
+    /** 评估口径（R2-1）：TRACE / SESSION；历史结果为 null，按 TRACE 处理 */
+    private String scope;
+    /** SESSION scope：所属会话；TRACE scope 为 null（会话可从 trace 反查） */
+    private String sessionId;
+    /** 产出该结论的评估规则 key（R2-1）；手动评估为 null */
+    private String ruleKey;
+
     private LocalDateTime createdAt;
 
-    /** 数据集运行原因码（仅内存传递，不落 et_eval_result） */
-    @TableField(exist = false)
+    /**
+     * 结论原因码（JUDGE_DISAGREEMENT / JUDGE_MEAN_BELOW_MIN_SCORE 等）。
+     * 落库：排查与筛选要靠它，只留在内存里的话"为什么判 UNKNOWN"事后无法追溯。
+     */
     private String reasonCode;
 
     /** 数据集运行：本次是否实际发起了评审模型调用（用于调用次数统计） */
@@ -80,6 +89,8 @@ public class EvalResultEntity {
     /** CLAIMS：逐条 claim 结果 JSON */
     @TableField(exist = false)
     private String claimsJson;
+    /** R3-3：多 judge 的原始请求/响应留痕（每个 model 一条） */
+    private String judgeRecordsJson;
     /** CLAIMS：聚合结果 JSON（passCount/failCount/unknownCount/passRatio） */
     @TableField(exist = false)
     private String claimAggregateJson;

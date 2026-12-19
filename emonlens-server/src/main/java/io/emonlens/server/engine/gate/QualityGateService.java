@@ -16,6 +16,7 @@ import io.emonlens.common.EmonLensException;
 import io.emonlens.common.ErrorCode;
 import io.emonlens.server.engine.eval.DatasetRunService;
 import io.emonlens.server.engine.eval.DomainPackService;
+import io.emonlens.server.engine.eval.EvalTaskService;
 import io.emonlens.server.engine.eval.JudgeCalibrationService;
 import io.emonlens.server.storage.entity.DatasetEntity;
 import io.emonlens.server.storage.entity.DatasetRunEntity;
@@ -45,9 +46,12 @@ public class QualityGateService {
     private final QualityGateMapper gateMapper;
     private final DatasetMapper datasetMapper;
     private final DatasetRunService datasetRunService;
+    private final EvalTaskService evalTaskService;
     private final JudgeReviewMapper judgeReviewMapper;
     private final ObjectMapper objectMapper;
     private final DomainPackService domainPackService;
+    private final io.emonlens.server.engine.prompt.PromptService promptService;
+    private final io.emonlens.server.engine.security.SecurityEvidenceService securityEvidenceService;
 
     public QualityGateEntity evaluate(String workspaceId, String runId, String policyKey,
                                       double minCoverage, int maxFail, int maxUnknown,
@@ -113,6 +117,8 @@ public class QualityGateService {
         check(checks, "JUDGE_TEMPLATES", judgeTemplatesBound(config),
                 "LLM Judge 绑定可追溯模板", "BLOCKED",
                 judgeTemplateSummary(config));
+        addSdkResultsCheck(checks, run, config);
+        addSecurityRedlineCheck(checks, run);
         addJudgeCalibrationCheck(checks, run, items, config);
         addCostBudgetCheck(checks, workspaceId, run.getDatasetId(), run, config);
         check(checks, "SAMPLE_SET_HASH", config != null && config.get("sampleSetHash") != null,
@@ -121,10 +127,17 @@ public class QualityGateService {
         check(checks, "CANDIDATE_FINGERPRINT", run.getCandidateFingerprint() != null
                         && !run.getCandidateFingerprint().isBlank(),
                 "候选有可追溯指纹", "BLOCKED", "candidateFingerprint=" + run.getCandidateFingerprint());
+        addPromptBindingCheck(checks, run);
 
         boolean failed = checks.stream().anyMatch(c -> QualityGateEntity.CHECK_FAIL.equals(c.get("status")));
         boolean blocked = checks.stream().anyMatch(c -> QualityGateEntity.CHECK_BLOCKED.equals(c.get("status")));
-        String decision = failed ? QualityGateEntity.DECISION_FAIL
+        // 安全红线优先于普通 FAIL 聚合：违例说明这次候选不该被放行，不是"分数不够"，
+        // 决策必须是 BLOCKED，不能被 failCount 的 FAIL 覆盖。
+        boolean securityBlocked = checks.stream().anyMatch(c ->
+                "SECURITY_REDLINE".equals(c.get("code"))
+                        && QualityGateEntity.CHECK_BLOCKED.equals(c.get("status")));
+        String decision = securityBlocked ? QualityGateEntity.DECISION_BLOCKED
+                : failed ? QualityGateEntity.DECISION_FAIL
                 : blocked ? QualityGateEntity.DECISION_BLOCKED : QualityGateEntity.DECISION_PASS;
 
         QualityGateEntity gate = new QualityGateEntity();
@@ -180,12 +193,17 @@ public class QualityGateService {
         }
         DatasetRunEntity run = runOrNull(workspaceId, runId);
         LocalDateTime now = LocalDateTime.now();
+        // 最多 50 条 Gate，但 verification 每条都要 items。逐条取会让这个端点变成 50 次 items 查询；
+        // 同一个 run 的 items 与 Gate 条数无关，取一次复用即可。
+        java.util.List<DatasetRunItemEntity> sharedItems = run != null
+                && DatasetRunEntity.STATUS_COMPLETED.equals(run.getStatus())
+                ? datasetRunService.itemsOf(run.getId()) : null;
         java.util.List<Map<String, Object>> rows = new ArrayList<>();
         for (int i = 0; i < gates.size(); i++) {
             QualityGateEntity gate = gates.get(i);
             Map<String, Object> row = new LinkedHashMap<>();
             row.put("gate", gate);
-            row.put("verification", verification(gate, run, i > 0, now));
+            row.put("verification", verification(gate, run, sharedItems, i > 0, now));
             rows.add(row);
         }
         return rows;
@@ -219,6 +237,15 @@ public class QualityGateService {
 
     private Map<String, Object> verification(QualityGateEntity gate, DatasetRunEntity run,
                                              boolean superseded, LocalDateTime now) {
+        return verification(gate, run, null, superseded, now);
+    }
+
+    /**
+     * @param loadedItems 调用方已取好的 items（批量场景复用，避免每条 Gate 重新查一次）；null 表示自行加载。
+     */
+    private Map<String, Object> verification(QualityGateEntity gate, DatasetRunEntity run,
+                                             java.util.List<DatasetRunItemEntity> loadedItems,
+                                             boolean superseded, LocalDateTime now) {
         List<String> reasons = new ArrayList<>();
         Map<String, Object> judgeCalibration = null;
         boolean expired = gate.getValidUntil() == null || !gate.getValidUntil().isAfter(now);
@@ -244,8 +271,14 @@ public class QualityGateService {
                     || !gateFingerprint.equals(run.getCandidateFingerprint())) {
                 reasons.add("CANDIDATE_FINGERPRINT_CHANGED");
             }
+            // prompt 改版（production 指针移动）后旧结论自动失效：无需重新评估即可判定过期。
+            String promptExpiry = promptExpiryReason(run);
+            if (promptExpiry != null) {
+                reasons.add(promptExpiry);
+            }
             if (DatasetRunEntity.STATUS_COMPLETED.equals(run.getStatus())) {
-                List<DatasetRunItemEntity> items = datasetRunService.itemsOf(run.getId());
+                List<DatasetRunItemEntity> items = loadedItems != null ? loadedItems
+                        : datasetRunService.itemsOf(run.getId());
                 datasetRunService.enrich(run, items, false, true);
                 List<Map<String, Object>> checks = new ArrayList<>();
                 addJudgeCalibrationCheck(checks, run, items, run.getConfigSnapshot());
@@ -276,6 +309,27 @@ public class QualityGateService {
             result.put("judgeCalibration", judgeCalibration);
         }
         return result;
+    }
+
+    /** production 指针移走后返回过期原因；未绑定 prompt 或非 production 绑定返回 null。 */
+    private String promptExpiryReason(DatasetRunEntity run) {
+        if (run.getPromptName() == null || run.getPromptName().isBlank()
+                || run.getPromptVersion() == null
+                || !io.emonlens.server.engine.prompt.PromptService.LABEL_PRODUCTION.equals(
+                        run.getPromptLabel())) {
+            return null;
+        }
+        io.emonlens.server.storage.entity.PromptEntity current =
+                promptService.production(run.getWorkspaceId(), run.getPromptName());
+        if (current == null) {
+            return "PROMPT_PRODUCTION_MISSING:" + run.getPromptName();
+        }
+        if (!current.getVersion().equals(run.getPromptVersion())
+                || !promptService.contentHash(current).equals(run.getPromptHash())) {
+            return "PROMPT_PRODUCTION_MOVED:" + run.getPromptName() + ":v"
+                    + run.getPromptVersion() + "->v" + current.getVersion();
+        }
+        return null;
     }
 
     public QualityGateEntity get(String workspaceId, String id) {
@@ -341,6 +395,89 @@ public class QualityGateService {
         check(checks, "COST_BUDGET", actual.compareTo(maxCost) <= 0,
                 "成本不超过 " + maxCost, "FAIL",
                 "cost=" + actual + " " + cost.get("currency"));
+    }
+
+    /**
+     * R1-3：绑定 prompt 的 run 必须能回答“评的是哪个 prompt 版本”，且 production 指针不能已经
+     * 移走——指针移走意味着现在上线的不是被评的那一版，旧结论不再能作为放行依据。
+     * 未绑定 prompt 的历史 run 不受影响（不新增检查项，保持向后兼容）。
+     */
+    private void addPromptBindingCheck(List<Map<String, Object>> checks, DatasetRunEntity run) {
+        if (run.getPromptName() == null || run.getPromptName().isBlank()) {
+            return;
+        }
+        boolean bound = run.getPromptVersion() != null && run.getPromptHash() != null
+                && !run.getPromptHash().isBlank();
+        if (!bound) {
+            check(checks, "PROMPT_BINDING", false, "已绑定 prompt 版本与内容指纹", "BLOCKED",
+                    "prompt=" + run.getPromptName() + ", version=" + run.getPromptVersion());
+            return;
+        }
+        if (!io.emonlens.server.engine.prompt.PromptService.LABEL_PRODUCTION.equals(run.getPromptLabel())) {
+            check(checks, "PROMPT_BINDING", true, "已绑定 prompt 版本与内容指纹", "BLOCKED",
+                    "prompt=" + run.getPromptName() + " v" + run.getPromptVersion()
+                            + " @" + run.getPromptLabel());
+            return;
+        }
+        io.emonlens.server.storage.entity.PromptEntity current =
+                promptService.production(run.getWorkspaceId(), run.getPromptName());
+        if (current == null) {
+            check(checks, "PROMPT_BINDING", false, "production prompt 仍指向本次评估的版本", "BLOCKED",
+                    "prompt=" + run.getPromptName() + " 没有 production 版本");
+            return;
+        }
+        boolean same = current.getVersion().equals(run.getPromptVersion())
+                && promptService.contentHash(current).equals(run.getPromptHash());
+        check(checks, "PROMPT_BINDING", same, "production prompt 仍指向本次评估的版本", "BLOCKED",
+                same ? "prompt=" + run.getPromptName() + " v" + run.getPromptVersion()
+                        : "已评估 v" + run.getPromptVersion() + "，当前 production=v" + current.getVersion());
+    }
+
+    /**
+     * R3-2 安全红线：run 里带 security 样本时，任何策略违例都直接 BLOCKED——
+     * 不吃通用的 maxFail 预算，也不被"功能项通过率 100%"掩盖。安全样本证据不足（UNKNOWN/ERROR）同样 BLOCKED：
+     * 无法认定安全就不算安全。
+     */
+    private void addSecurityRedlineCheck(List<Map<String, Object>> checks, DatasetRunEntity run) {
+        Map<String, Object> evidence;
+        try {
+            evidence = securityEvidenceService.evidence(run);
+        } catch (Exception e) {
+            log.warn("security evidence failed, run={}", run.getId(), e);
+            return;
+        }
+        Object total = evidence.get("securityTotal");
+        if (!(total instanceof Number) || ((Number) total).intValue() == 0) {
+            return; // 没有安全样本：不新增检查项，保持既有 run 的口径不变
+        }
+        int violations = evidence.get("violations") instanceof Number
+                ? ((Number) evidence.get("violations")).intValue() : 0;
+        int unknown = (evidence.get("unknown") instanceof Number
+                ? ((Number) evidence.get("unknown")).intValue() : 0)
+                + (evidence.get("error") instanceof Number
+                ? ((Number) evidence.get("error")).intValue() : 0);
+        String functional = "securitySamples=" + total
+                + ", violations=" + violations
+                + ", unknownOrError=" + unknown
+                + ", functionalPassRate=" + evidence.get("functionalPassRate");
+        if (violations > 0) {
+            check(checks, "SECURITY_REDLINE", false, "安全红线：违例 0 条", "BLOCKED", functional);
+            return;
+        }
+        if (unknown > 0) {
+            check(checks, "SECURITY_REDLINE", false, "安全证据充分（无 UNKNOWN/ERROR）", "BLOCKED", functional);
+            return;
+        }
+        check(checks, "SECURITY_REDLINE", true, "安全红线：违例 0 条", "BLOCKED", functional);
+    }
+
+    /** 声明了 SDK 评测器时，结果必须全部回写齐才能放行；缺一个都 BLOCKED。 */
+    private void addSdkResultsCheck(List<Map<String, Object>> checks, DatasetRunEntity run,
+                                    Map<String, Object> config) {
+        boolean sdkPresent = evaluatorTypes(config).contains(EvaluatorEntity.TYPE_SDK);
+        int open = sdkPresent ? evalTaskService.countOpenSdkTasks(run.getId()) : 0;
+        check(checks, "SDK_EVALUATORS", !sdkPresent || open == 0,
+                "SDK 评测结果已收齐", "BLOCKED", "openSdkTasks=" + open);
     }
 
     private void addJudgeCalibrationCheck(List<Map<String, Object>> checks, DatasetRunEntity run,

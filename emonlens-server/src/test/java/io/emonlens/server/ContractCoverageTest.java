@@ -158,8 +158,11 @@ class ContractCoverageTest extends AbstractIntegrationTest {
                         throw new RuntimeException(e);
                     }
                 },
+                // 同一批 ingest 的两个 span 可能被微批切成两次落库：等两条都可见再断言，
+                // 否则会在“trace 已 COMPLETED 但 llm span 还没装配”时假失败（高负载下更常见）。
                 json -> readSafely(json).path("data").path("summary").path("status").asText()
-                        .equals("COMPLETED"),
+                        .equals("COMPLETED")
+                        && readSafely(json).path("data").path("spans").toString().contains("\"llm-1\""),
                 ASYNC_TIMEOUT_MS);
         JsonNode llmSpan = readSafely(detail).path("data").path("spans");
         assertThat(llmSpan.toString()).contains("\"cachedInputTokens\":640");
@@ -314,6 +317,28 @@ class ContractCoverageTest extends AbstractIntegrationTest {
                         org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(path))
                 .andReturn().getResponse();
         return response.getForwardedUrl();
+    }
+
+    @Test
+    void unsupportedContentTypeIsAClientErrorNotAServerError() throws Exception {
+        // 契约：把表单/纯文本 POST 到 JSON 接口属于客户端用法错误。落成 500 有两个实际后果：
+        // 监控把用法错误算成服务端故障；SDK 把 5xx 当可重试，会反复重试一个永远不可能成功的请求。
+        MockHttpServletResponse form = mockMvc.perform(
+                        org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                                .post("/api/v1/auth/login")
+                                .contentType(org.springframework.http.MediaType.APPLICATION_FORM_URLENCODED)
+                                .content("username=admin"))
+                .andReturn().getResponse();
+        assertThat(form.getStatus()).as("不支持的表单 Content-Type 应返回 415").isEqualTo(415);
+        assertThat(form.getContentAsString()).contains("Content-Type");
+
+        MockHttpServletResponse plain = mockMvc.perform(
+                        org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                                .post("/api/v1/auth/login")
+                                .contentType(org.springframework.http.MediaType.TEXT_PLAIN)
+                                .content("hello"))
+                .andReturn().getResponse();
+        assertThat(plain.getStatus()).as("text/plain 同样应是 415").isEqualTo(415);
     }
 
     @Test

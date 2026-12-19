@@ -38,3 +38,17 @@ artifacts/
 .orchelon
 design
 emonlens-ui/.impeccable
+
+# 内部设计/验收文档与 AWR 台账：遵循 CONTRIBUTING「设计文档由维护者内部同步（不随本仓库发布）」，
+# 只发布操作类文档（部署/接入/日常操作），这些内容仅保留在本地
+/design/
+/test/
+work-ledger.yaml
+
+# AWR 全部为本地运行时状态（state.db、锁文件、验收报告、content review 回执等）：
+# 一律不入库，避免把机器本地状态与每次校验产物提交到远端
+.awr/
+# 台账重建时移开的旧状态（仅本地留证）
+.awr.broken-*/
+# 临时产物（日志/构建输出）：统一写到项目外的临时目录，万一落下也不入库
+/.tmp*

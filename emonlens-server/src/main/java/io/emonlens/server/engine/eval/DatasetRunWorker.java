@@ -7,6 +7,7 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import javax.annotation.PostConstruct;
 import javax.annotation.PreDestroy;
@@ -40,16 +41,21 @@ public class DatasetRunWorker {
     private final DatasetRunService datasetRunService;
     private final DatasetRunItemMapper datasetRunItemMapper;
     private final DatasetReplayService datasetReplayService;
+    private final io.emonlens.server.engine.sim.ConversationSimulator conversationSimulator;
     private final EvaluationRunService evaluationRunService;
     private final DatasetRunCredentialStore credentialStore;
     private final RunTokenBudgetStore tokenBudgetStore;
     private final EvalTaskService evalTaskService;
     private final EvalCacheService evalCacheService;
+    private final SdkEvalResultService sdkEvalResultService;
     private final ObjectMapper objectMapper;
     private final EmonLensProperties properties;
 
     private volatile boolean running = true;
     private final List<Thread> workers = new ArrayList<>();
+
+    /** SDK 宽限清理的扫描间隔：清理本身是轻查询，但不必每个轮询周期都跑 */
+    private static final long SDK_SWEEP_INTERVAL_MS = 60_000L;
 
     @PostConstruct
     public void start() {
@@ -81,9 +87,15 @@ public class DatasetRunWorker {
     }
 
     private void loop() {
+        long lastSdkSweep = 0;
         while (running) {
             try {
                 datasetRunService.recoverExpiredLeases();
+                long now = System.currentTimeMillis();
+                if (now - lastSdkSweep > SDK_SWEEP_INTERVAL_MS) {
+                    lastSdkSweep = now;
+                    sdkEvalResultService.recoverExpiredSdkTasks();
+                }
                 DatasetRunEntity run = datasetRunService.claimNextPending();
                 if (run != null) {
                     try {
@@ -195,7 +207,12 @@ public class DatasetRunWorker {
     private void executeItem(DatasetRunEntity run, DatasetRunItemEntity item, String mode,
                              List<EvaluatorEntity> evaluators, Map<String, Object> config,
                              Map<String, EvalTaskEntity> tasks) {
-        if (!evalTaskService.beginItem(tasks, item.getId())) {
+        // SDK 评估器由外部执行回写，服务端只跑其余类型；SDK 任务在账本里保持 PENDING，
+        // 其样本级结论先按 AWAITING_SDK_RESULTS 的 UNKNOWN 占位，回写后重聚合翻正。
+        List<EvaluatorEntity> serverEvaluators = evaluators.stream()
+                .filter(e -> !EvaluatorEntity.TYPE_SDK.equals(e.getType()))
+                .collect(java.util.stream.Collectors.toList());
+        if (!evalTaskService.beginItem(tasks, item.getId(), Set.of(EvaluatorEntity.TYPE_SDK))) {
             log.info("item tasks no longer runnable, skip item, run={} item={}", run.getId(), item.getId());
             return;
         }
@@ -205,16 +222,86 @@ public class DatasetRunWorker {
                     "样本快照无法解析", evaluators, 0, 0, null, null, null, null, null, tasks);
             return;
         }
-        EvaluationSample sample = sampleFrom(snapshot);
+        EvaluationSample sample = SampleSnapshots.from(snapshot);
         long start = System.currentTimeMillis();
         int generationCalls = 0;
         Integer generationPromptTokens = null;
         Integer generationCompletionTokens = null;
         String replayOutputForColumn = null;
         int maxChars = properties.getDatasetRun().getMaxSnapshotChars();
+        // R3-1 REPLAY_SIM：三相用量分开记（simulation=模拟用户，generation=被测 Agent，judge=评估器）
+        Map<String, Object> simulationPhases = null;
 
         try {
-            if (DatasetRunSnapshotService.MODE_REPLAY.equals(mode)) {
+            if (DatasetRunSnapshotService.MODE_REPLAY_SIM.equals(mode)) {
+                Map<String, Object> simulationConfig = asMap(config.get("simulation"));
+                Map<String, Object> simGeneration = asMap(config.get("generation"));
+                String simModel = simGeneration == null ? null : asString(simGeneration.get("model"));
+                io.emonlens.server.engine.sim.ConversationSimulator.SimResult sim;
+                try {
+                    sim = conversationSimulator.simulate(run.getWorkspaceId(), run.getId(),
+                            item.getItemId(), sample.getInput(), simulationConfig, simModel);
+                } catch (Exception e) {
+                    String message = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                    recordFailure(item, EvaluatorEntity.LABEL_ERROR, "SIMULATION_FAILED", message,
+                            evaluators, 0, 0, sample, null, null, null, null, tasks);
+                    return;
+                }
+                if (sim.getTurns().isEmpty()) {
+                    recordFailure(item, EvaluatorEntity.LABEL_ERROR, sim.getStopReason() == null
+                                    ? "SIMULATION_EMPTY" : sim.getStopReason(),
+                            sim.getError() == null ? "仿真没有产生有效轮次" : sim.getError(),
+                            evaluators, sim.getAgentCalls(), 0, sample, null, null, null, null, tasks);
+                    return;
+                }
+                generationCalls = sim.getAgentCalls();
+                generationPromptTokens = sim.getAgentPromptTokens();
+                generationCompletionTokens = sim.getAgentCompletionTokens();
+                simulationPhases = new LinkedHashMap<>();
+                simulationPhases.put("simulation", Map.of(
+                        "calls", sim.getSimulationCalls(),
+                        "promptTokens", sim.getSimulationPromptTokens(),
+                        "completionTokens", sim.getSimulationCompletionTokens()));
+                simulationPhases.put("generation", Map.of(
+                        "calls", sim.getAgentCalls(),
+                        "promptTokens", sim.getAgentPromptTokens() == null ? 0 : sim.getAgentPromptTokens(),
+                        "completionTokens", sim.getAgentCompletionTokens() == null
+                                ? 0 : sim.getAgentCompletionTokens()));
+                simulationPhases.put("stopReason", sim.getStopReason());
+                simulationPhases.put("turns", sim.getTurns().size());
+                simulationPhases.put("traceIds", sim.getTraceIds());
+                simulationPhases.put("sessionId", sim.getSessionId());
+                sample.setTraceId(sim.getSessionId());
+                sample.setSourceTraceId(null);
+                if (sample.getAgentKey() == null || sample.getAgentKey().isBlank()) {
+                    sample.setAgentKey(io.emonlens.server.engine.sim.ConversationSimulator.AGENT_KEY);
+                    sample.setAgentVersion("sim");
+                }
+                sample.setCandidateOutput(sim.getTranscript());
+                sample.setSpanCount(sim.getTraceIds().size());
+                sample.setErrorCount("AGENT_ERROR".equals(sim.getStopReason())
+                        || "SIMULATOR_ERROR".equals(sim.getStopReason()) ? 1 : 0);
+                sample.setToolCalls(0L);
+                sample.setLlmCalls((long) sim.getTurns().size());
+                boolean simComplete = sim.getTranscript() == null
+                        || sim.getTranscript().length() <= maxChars;
+                sample.setCandidateComplete(simComplete);
+                sample.setContentStatus(simComplete ? "COMPLETE" : "CONTENT_TRUNCATED");
+                sample.setContentStatusReason(simComplete ? null
+                        : "仿真会话超过快照上限 " + maxChars + " 字符，无法完整评估");
+                sample.getContents().put("prompt", sample.getInput());
+                sample.getContentCaptureModes().put("prompt", "FULL");
+                sample.getContentTruncated().put("prompt", false);
+                if (sim.getTranscript() != null) {
+                    sample.getContents().put("completion", sim.getTranscript());
+                    sample.getContentCaptureModes().put("completion", "FULL");
+                    sample.getContentTruncated().put("completion", !simComplete);
+                }
+                // 对话预设评估器读 turns：把仿真轮次直接喂进样本契约 v2 的 turns 结构
+                sample.getTurns().clear();
+                sample.getTurns().addAll(sim.getTurns());
+                replayOutputForColumn = storeText(sim.getTranscript(), maxChars);
+            } else if (DatasetRunSnapshotService.MODE_REPLAY.equals(mode)) {
                 String input = sample.getInput();
                 if (input == null || input.isBlank()) {
                     recordFailure(item, EvaluatorEntity.LABEL_ERROR, "INPUT_MISSING",
@@ -277,7 +364,7 @@ public class DatasetRunWorker {
             int judgeCalls = 0;
             Integer judgePromptTokens = null;
             Integer judgeCompletionTokens = null;
-            for (EvaluatorEntity evaluator : evaluators) {
+            for (EvaluatorEntity evaluator : serverEvaluators) {
                 Map<String, Object> resultMap = new LinkedHashMap<>();
                 resultMap.put("evaluatorId", evaluator.getId());
                 resultMap.put("evaluatorKey", evaluator.getEvaluatorKey());
@@ -305,7 +392,8 @@ public class DatasetRunWorker {
                         result = evaluationRunService.evaluateSample(evaluator, sample);
                     }
                     String label = normalizeLabel(result.getLabel());
-                    int calls = Boolean.TRUE.equals(result.getJudgeCalled()) ? 1 : 0;
+                    int calls = Boolean.TRUE.equals(result.getJudgeCalled())
+                            ? Math.max(1, judgeCallCount(result)) : 0;
                     judgeCalls += calls;
                     judgePromptTokens = plus(judgePromptTokens, result.getPromptTokens());
                     judgeCompletionTokens = plus(judgeCompletionTokens, result.getCompletionTokens());
@@ -314,6 +402,11 @@ public class DatasetRunWorker {
                     resultMap.put("reasonCode", result.getReasonCode());
                     resultMap.put("reason", truncate(result.getReason() == null ? "" : result.getReason(), 5000));
                     resultMap.put("judgeModel", result.getJudgeModel());
+                    if (result.getJudgeRecordsJson() != null
+                            && !result.getJudgeRecordsJson().isEmpty()) {
+                        // R3-3：多 judge 的原始请求/响应留痕进任务账本
+                        resultMap.put("judgeRecords", parseJson(result.getJudgeRecordsJson()));
+                    }
                     if (result.getCriterionResultsJson() != null
                             && !result.getCriterionResultsJson().isEmpty()) {
                         resultMap.put("criteria", parseJson(result.getCriterionResultsJson()));
@@ -365,16 +458,20 @@ public class DatasetRunWorker {
                 }
                 evaluatorResults.add(resultMap);
             }
+            for (EvaluatorEntity evaluator : evaluators) {
+                if (EvaluatorEntity.TYPE_SDK.equals(evaluator.getType())) {
+                    evaluatorResults.add(awaitingSdkEntry(evaluator));
+                }
+            }
 
-            String aggregateLabel = aggregateLabel(evaluatorResults);
-            String aggregateReasonCode = aggregateReasonCode(evaluatorResults, aggregateLabel);
-            String aggregateReason = aggregateReason(evaluatorResults);
-            BigDecimal aggregateScore = averageScore(evaluatorResults);
+            String aggregateLabel = RunItemAggregator.aggregateLabel(evaluatorResults);
+            String aggregateReasonCode = RunItemAggregator.aggregateReasonCode(evaluatorResults, aggregateLabel);
+            String aggregateReason = RunItemAggregator.aggregateReason(evaluatorResults);
+            BigDecimal aggregateScore = RunItemAggregator.averageScore(evaluatorResults);
             long latencyMs = System.currentTimeMillis() - start;
 
             Map<String, Object> details = new LinkedHashMap<>();
-            details.put("status", EvaluatorEntity.LABEL_ERROR.equals(aggregateLabel) ? "ERROR"
-                    : EvaluatorEntity.LABEL_UNKNOWN.equals(aggregateLabel) ? "UNKNOWN" : "DONE");
+            details.put("status", RunItemAggregator.statusOf(aggregateLabel));
             details.put("reasonCode", aggregateReasonCode);
             details.put("reason", truncate(aggregateReason, 5000));
             details.put("reasonTruncated", aggregateReason.length() > 5000);
@@ -391,6 +488,13 @@ public class DatasetRunWorker {
             details.put("calls", calls(generationCalls, judgeCalls));
             details.put("usage", usage(generationCalls, judgeCalls, generationPromptTokens,
                     generationCompletionTokens, judgePromptTokens, judgeCompletionTokens));
+            if (simulationPhases != null) {
+                Map<String, Object> phases = new LinkedHashMap<>(simulationPhases);
+                phases.put("judge", Map.of("calls", judgeCalls,
+                        "promptTokens", judgePromptTokens == null ? 0 : judgePromptTokens,
+                        "completionTokens", judgeCompletionTokens == null ? 0 : judgeCompletionTokens));
+                details.put("usagePhases", phases);
+            }
             if (EvaluatorEntity.LABEL_ERROR.equals(aggregateLabel)) {
                 details.put("errorCode", aggregateReasonCode);
                 details.put("error", truncate(aggregateReason, 5000));
@@ -410,6 +514,31 @@ public class DatasetRunWorker {
                     replayOutputForColumn, new ExecutionUsage(generationCalls, generationPromptTokens,
                             generationCompletionTokens), tasks);
         }
+    }
+
+    /** SDK 评估器的样本级占位条目：结果回写前按 UNKNOWN 参与聚合，保持计数守恒。 */
+    private Map<String, Object> awaitingSdkEntry(EvaluatorEntity evaluator) {
+        Map<String, Object> entry = new LinkedHashMap<>();
+        entry.put("evaluatorId", evaluator.getId());
+        entry.put("evaluatorKey", evaluator.getEvaluatorKey());
+        entry.put("evaluatorVersion", evaluator.getVersion());
+        entry.put("type", evaluator.getType());
+        entry.put("label", EvaluatorEntity.LABEL_UNKNOWN);
+        entry.put("score", null);
+        entry.put("reasonCode", "AWAITING_SDK_RESULTS");
+        entry.put("reason", "等待 SDK 评测结果回写");
+        entry.put("judgeCalled", false);
+        return entry;
+    }
+
+    /** 单 judge 记 1 次；多 judge 按留痕条数记（三相成本里的 judge 才准）。 */
+    private int judgeCallCount(EvalResultEntity result) {
+        String json = result.getJudgeRecordsJson();
+        if (json == null || json.isBlank()) {
+            return 1;
+        }
+        Object parsed = parseJson(json);
+        return parsed instanceof List ? Math.max(1, ((List<?>) parsed).size()) : 1;
     }
 
     private void recordFailure(DatasetRunItemEntity item, String label, String reasonCode, String reason,
@@ -432,8 +561,7 @@ public class DatasetRunWorker {
             results.add(result);
         }
         Map<String, Object> details = new LinkedHashMap<>();
-        details.put("status", EvaluatorEntity.LABEL_ERROR.equals(label) ? "ERROR"
-                : EvaluatorEntity.LABEL_UNKNOWN.equals(label) ? "UNKNOWN" : "DONE");
+        details.put("status", RunItemAggregator.statusOf(label));
         details.put("reasonCode", reasonCode);
         details.put("reason", truncate(reason, 5000));
         details.put("evaluators", results);
@@ -487,103 +615,6 @@ public class DatasetRunWorker {
         item.setResultDetailsJson(toJson(details));
         item.setResultDetails(details);
         datasetRunItemMapper.updateById(item);
-    }
-
-    private String aggregateLabel(List<Map<String, Object>> results) {
-        if (results.isEmpty()) {
-            return EvaluatorEntity.LABEL_ERROR;
-        }
-        boolean error = false;
-        boolean unknown = false;
-        for (Map<String, Object> result : results) {
-            String label = asString(result.get("label"));
-            if (EvaluatorEntity.LABEL_FAIL.equals(label)) {
-                return EvaluatorEntity.LABEL_FAIL;
-            }
-            if (EvaluatorEntity.LABEL_ERROR.equals(label)) {
-                error = true;
-            } else if (!EvaluatorEntity.LABEL_PASS.equals(label)) {
-                unknown = true;
-            }
-        }
-        return error ? EvaluatorEntity.LABEL_ERROR
-                : unknown ? EvaluatorEntity.LABEL_UNKNOWN : EvaluatorEntity.LABEL_PASS;
-    }
-
-    private String aggregateReasonCode(List<Map<String, Object>> results, String aggregateLabel) {
-        for (Map<String, Object> result : results) {
-            if (aggregateLabel.equals(asString(result.get("label")))
-                    && result.get("reasonCode") != null) {
-                return asString(result.get("reasonCode"));
-            }
-        }
-        return EvaluatorEntity.LABEL_PASS.equals(aggregateLabel) ? "PASS" : "MULTI_EVALUATOR_UNKNOWN";
-    }
-
-    private String aggregateReason(List<Map<String, Object>> results) {
-        List<String> parts = new ArrayList<>();
-        for (Map<String, Object> result : results) {
-            String key = asString(result.get("evaluatorKey"));
-            String label = asString(result.get("label"));
-            String reason = asString(result.get("reason"));
-            parts.add("[" + key + "] " + label + (reason == null || reason.isBlank() ? "" : ": " + reason));
-        }
-        return String.join("; ", parts);
-    }
-
-    private BigDecimal averageScore(List<Map<String, Object>> results) {
-        double sum = 0;
-        int n = 0;
-        for (Map<String, Object> result : results) {
-            Object score = result.get("score");
-            if (score instanceof Number) {
-                sum += ((Number) score).doubleValue();
-                n++;
-            }
-        }
-        return n == 0 ? null : BigDecimal.valueOf(sum / n).setScale(2, java.math.RoundingMode.HALF_UP);
-    }
-
-    private EvaluationSample sampleFrom(Map<String, Object> snapshot) {
-        EvaluationSample sample = new EvaluationSample();
-        sample.setItemId(asString(snapshot.get("itemId")));
-        sample.setItemOrder(asInteger(snapshot.get("itemOrder")));
-        sample.setTraceId(asString(snapshot.get("traceId")));
-        sample.setSourceTraceId(asString(snapshot.get("sourceTraceId")));
-        sample.setAgentKey(asString(snapshot.get("agentKey")));
-        sample.setAgentVersion(asString(snapshot.get("agentVersion")));
-        sample.setInput(asString(snapshot.get("input")));
-        sample.setCandidateOutput(asString(snapshot.get("candidateOutput")));
-        sample.setExpectedOutput(asString(snapshot.get("expectedOutput")));
-        sample.setSchemaVersion(asInteger(snapshot.get("schemaVersion")));
-        sample.setCaseHash(asString(snapshot.get("caseHash")));
-        sample.setRetrievalContext(mapList(snapshot.get("retrievalContext")));
-        sample.setExpectedTools(mapList(snapshot.get("expectedTools")));
-        sample.setToolsCalled(mapList(snapshot.get("toolsCalled")));
-        sample.setTurns(mapList(snapshot.get("turns")));
-        Map<String, Object> expectations = asMap(snapshot.get("expectations"));
-        sample.setExpectations(expectations == null ? new LinkedHashMap<>() : expectations);
-        sample.setSpanCount(asInteger(snapshot.get("spanCount")));
-        sample.setErrorCount(asInteger(snapshot.get("errorCount")));
-        sample.setDurationMs(asLong(snapshot.get("durationMs")));
-        sample.setToolCalls(asLong(snapshot.get("toolCalls")));
-        sample.setLlmCalls(asLong(snapshot.get("llmCalls")));
-        sample.setTraceDigest(asString(snapshot.get("traceDigest")));
-        sample.setContents(stringMap(snapshot.get("contents")));
-        sample.setContentCaptureModes(stringMap(snapshot.get("contentCaptureModes")));
-        Map<String, Boolean> truncated = new LinkedHashMap<>();
-        Map<?, ?> rawTruncated = asMap(snapshot.get("contentTruncated"));
-        if (rawTruncated != null) {
-            for (Map.Entry<?, ?> e : rawTruncated.entrySet()) {
-                truncated.put(String.valueOf(e.getKey()), Boolean.TRUE.equals(e.getValue()));
-            }
-        }
-        sample.setContentTruncated(truncated);
-        sample.setContentStatus(asString(snapshot.get("contentStatus")));
-        sample.setContentStatusReason(asString(snapshot.get("contentStatusReason")));
-        Object complete = snapshot.get("candidateComplete");
-        sample.setCandidateComplete(complete instanceof Boolean ? (Boolean) complete : null);
-        return sample;
     }
 
     @SuppressWarnings("unchecked")
@@ -785,31 +816,6 @@ public class DatasetRunWorker {
     @SuppressWarnings("unchecked")
     private Map<String, Object> asMap(Object value) {
         return value instanceof Map ? (Map<String, Object>) value : null;
-    }
-
-    private List<Map<String, Object>> mapList(Object value) {
-        List<Map<String, Object>> result = new ArrayList<>();
-        if (!(value instanceof List)) {
-            return result;
-        }
-        for (Object item : (List<?>) value) {
-            Map<String, Object> map = asMap(item);
-            if (map != null) {
-                result.add(map);
-            }
-        }
-        return result;
-    }
-
-    private Map<String, String> stringMap(Object value) {
-        Map<String, String> result = new LinkedHashMap<>();
-        Map<?, ?> map = asMap(value);
-        if (map != null) {
-            for (Map.Entry<?, ?> e : map.entrySet()) {
-                result.put(String.valueOf(e.getKey()), e.getValue() == null ? null : String.valueOf(e.getValue()));
-            }
-        }
-        return result;
     }
 
     private String asString(Object value) {

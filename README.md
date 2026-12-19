@@ -76,6 +76,7 @@ def answer(question: str) -> str:
 | OpenAI drop-in | 把 `from openai import OpenAI` 换成 `from emonlens.integrations.openai import OpenAI` |
 | LangChain | 挂 `EmonLensCallbackHandler` |
 | CLI Agent hooks | `emonlens-codex-setup` / `emonlens-claude-setup` / `emonlens-zcode-setup` |
+| DeepSeek Harness | `emonlens-dsh-sync`（按会话文件回放，非钩子协议） |
 | 手动埋点 | `with Trace(session_id=..., input=...) as tr: tr.llm(...)` |
 | OTLP/HTTP | `POST /api/v1/ingest/otlp/v1/traces` |
 | HTTP/JSON | `POST /api/v1/ingest/events`，单批 ≤ 500 span |
